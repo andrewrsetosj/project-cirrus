@@ -11,6 +11,9 @@ import FidelityPositions from './components/FidelityPositions'
 import Research from './components/Research'
 import CheckpointTab from './components/Checkpoint'
 
+// Comparison funds besides SPY (which has its own state).
+const INDEX_FUNDS = ['RSP', 'QQQ', 'VT', 'IWM', 'XLK']
+
 export default function App() {
   // All accounts are fetched once and filtered client-side, so switching
   // accounts is instant instead of waiting on a refetch of stale views.
@@ -20,7 +23,7 @@ export default function App() {
   const [pricesLoading, setPricesLoading] = useState(false)
   const [spyData,        setSpyData]        = useState({})
   const [indexPrices,    setIndexPrices]    = useState({})
-  const [indexHistory,   setIndexHistory]   = useState({ RSP: {}, QQQ: {} })
+  const [indexHistory,   setIndexHistory]   = useState({})
   const [holdingsHistory, setHoldingsHistory] = useState({})
   const [allContributions, setAllContributions] = useState([])
   const [allIncomeLogs,    setAllIncomeLogs]    = useState([])
@@ -255,7 +258,7 @@ export default function App() {
       .catch(() => {})
   }, [])
 
-  // Fetch benchmark history (SPY/RSP/QQQ) from the earliest contribution date
+  // Fetch benchmark history (SPY plus INDEX_FUNDS) from the earliest contribution date
   // across ALL accounts — a superset range serves every account view, so this
   // runs once rather than on every account switch.
   // adjusted=1 gives the dividend-adjusted series, so the benchmark earns total
@@ -266,14 +269,14 @@ export default function App() {
     fetch(`/market/sparkdata?symbol=SPY&start=${start}&adjusted=1`)
       .then(r => r.json()).then(d => setSpyData(d)).catch(() => {})
     Promise.all([
-      fetch('/market/prices?symbols=SPY,RSP,QQQ').then(r => r.json()),
-      fetch(`/market/sparkdata?symbol=RSP&start=${start}&adjusted=1`).then(r => r.json()),
-      fetch(`/market/sparkdata?symbol=QQQ&start=${start}&adjusted=1`).then(r => r.json()),
-    ]).then(([idxPrices, rspHist, qqqHist]) => {
+      fetch(`/market/prices?symbols=SPY,${INDEX_FUNDS.join(',')}`).then(r => r.json()),
+      ...INDEX_FUNDS.map(sym =>
+        fetch(`/market/sparkdata?symbol=${sym}&start=${start}&adjusted=1`).then(r => r.json()).catch(() => ({}))),
+    ]).then(([idxPrices, ...hists]) => {
       const flat = {}
       Object.entries(idxPrices).forEach(([sym, info]) => { if (info?.price != null) flat[sym] = info.price })
       setIndexPrices(flat)
-      setIndexHistory({ RSP: rspHist, QQQ: qqqHist })
+      setIndexHistory(Object.fromEntries(INDEX_FUNDS.map((sym, i) => [sym, hists[i]])))
     }).catch(() => {})
   }, [allContributions])
 

@@ -1286,8 +1286,9 @@ def market_dailycloses():
 
 # SPY is the cap-weighted baseline and the anchor for beta/vol/drawdown; RSP is
 # the same 500 names equal-weighted, so the SPY-RSP spread reads market breadth;
-# QQQ is the large-cap tech tilt.
-BENCHMARKS = ('SPY', 'RSP', 'QQQ')
+# QQQ is the large-cap tech tilt. VT (global stocks), IWM (US small caps) and
+# XLK (S&P 500 tech sector) are extra reference lines, hidden until chosen.
+BENCHMARKS = ('SPY', 'RSP', 'QQQ', 'VT', 'IWM', 'XLK')
 
 
 @app.get('/analytics/timeseries')

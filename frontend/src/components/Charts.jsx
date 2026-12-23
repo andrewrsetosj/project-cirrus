@@ -94,7 +94,14 @@ export const INDEX_COLORS = {
   SPY: '#bd7042',  // muted clay
   RSP: '#3f9a6e',  // muted sage
   QQQ: '#7f6fbd',  // muted lavender
+  VT:  '#4f8fbf',  // muted steel blue
+  IWM: '#b89a3e',  // muted ochre
+  XLK: '#b0607f',  // muted rose
 }
+// Every comparison fund, in display order, and the ones drawn until the user
+// picks otherwise with the fund toggles on the dashboard.
+export const BENCHMARK_SYMS = ['SPY', 'RSP', 'QQQ', 'VT', 'IWM', 'XLK']
+export const DEFAULT_BENCHMARKS = ['SPY', 'RSP', 'QQQ']
 
 // Direct labels at each line's end (datasets opt in with `endLabel`)
 const endLabels = {
@@ -102,7 +109,7 @@ const endLabels = {
   afterDatasetsDraw(chart) {
     const { ctx } = chart
     chart.data.datasets.forEach((ds, di) => {
-      if (!ds.endLabel) return
+      if (!ds.endLabel || !chart.isDatasetVisible(di)) return
       const meta = chart.getDatasetMeta(di)
       let el = null
       for (let i = meta.data.length - 1; i >= 0; i--) {
@@ -204,7 +211,8 @@ function buildFundLine(history, contributions, dates, startDate, clamped) {
 }
 
 export function EquityCurve({ account = 'ira', trades, spyData = {}, contributions = [], indexHistory = {},
-                              positions = [], holdingsHistory = {}, prices = {}, clamped = false }) {
+                              positions = [], holdingsHistory = {}, prices = {}, clamped = false,
+                              shown = DEFAULT_BENCHMARKS }) {
   const isAll = account === 'all'
   const sorted = [...trades].sort((a, b) =>
     a.close_date < b.close_date ? -1 : a.close_date > b.close_date ? 1 : a.id - b.id
@@ -247,9 +255,7 @@ export function EquityCurve({ account = 'ira', trades, spyData = {}, contributio
 
   const fundDatasets = sorted.length && contributions.length
     ? [
-        { sym: 'SPY', history: spyData },
-        { sym: 'RSP', history: indexHistory.RSP ?? {} },
-        { sym: 'QQQ', history: indexHistory.QQQ ?? {} },
+        ...BENCHMARK_SYMS.map(sym => ({ sym, history: (sym === 'SPY' ? spyData : indexHistory[sym]) ?? {} })),
       ].flatMap(({ sym, history }) => {
         const line = buildFundLine(history, contributions, pointDates, firstInvestDate, clamped)
         if (!line) return []
@@ -259,6 +265,7 @@ export function EquityCurve({ account = 'ira', trades, spyData = {}, contributio
           data: line,
           borderColor: INDEX_COLORS[sym],
           borderWidth: 1.5,
+          hidden: !shown.includes(sym),
           pointRadius: ctx => ctx.dataIndex === line.length - 1 ? 2.5 : 0,
           pointHoverRadius: 4,
           pointBackgroundColor: INDEX_COLORS[sym],
@@ -368,7 +375,7 @@ export function EquityCurve({ account = 'ira', trades, spyData = {}, contributio
 // Unlike EquityCurve, whose x-axis is trade-close events, this one is calendar
 // time: a year of holding and a busy week are drawn to scale. `mode` picks what
 // the y-axis measures — dollars, or flow-neutral growth of an initial 1.00.
-export function PortfolioTimeSeries({ series = [], benchmarks = {}, mode = 'value' }) {
+export function PortfolioTimeSeries({ series = [], benchmarks = {}, mode = 'value', shown = DEFAULT_BENCHMARKS }) {
   if (!series.length) return null
 
   const labels = series.map(r => r.date)
@@ -404,6 +411,7 @@ export function PortfolioTimeSeries({ series = [], benchmarks = {}, mode = 'valu
       label: sym, endLabel: sym,
       data: labels.map(d => byDate.has(d) ? byDate.get(d) : null),
       borderColor: dim(INDEX_COLORS[sym], 0.62), borderWidth: 1,
+      hidden: !shown.includes(sym),
       pointRadius: 0, pointHoverRadius: 3, fill: false, tension: 0.2, spanGaps: true,
     }]
   })

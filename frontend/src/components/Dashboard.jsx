@@ -3,7 +3,7 @@ import { r2, tradeCategory, xirr } from '../utils/compute'
 import { fmtDollar, fmtPct, fmtNum } from '../utils/format'
 import MetricCard from './MetricCard'
 import MetricModal from './MetricModal'
-import { EquityCurve, PortfolioTimeSeries, SymbolPL, MonthlyPL, WinLossChart, HoldScatter, INDEX_COLORS } from './Charts'
+import { EquityCurve, PortfolioTimeSeries, SymbolPL, MonthlyPL, WinLossChart, HoldScatter, INDEX_COLORS, BENCHMARK_SYMS, DEFAULT_BENCHMARKS } from './Charts'
 
 const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']
 const fmtMonth = m => { const [y, mo] = m.split('-'); return `${MONTHS[+mo-1]} '${y.slice(2)}` }
@@ -280,7 +280,7 @@ function TopTradesTable({ trades, variant }) {
 
 // ── Dashboard ─────────────────────────────────────────────────────────────────
 
-export default function Dashboard({ account = 'ira', trades, spyData = {}, indexPrices = {}, indexHistory = { RSP: {}, QQQ: {} }, holdingsHistory = {}, contributions = [], positions = [], prices = {}, incomeLogs = [] }) {
+export default function Dashboard({ account = 'ira', trades, spyData = {}, indexPrices = {}, indexHistory = {}, holdingsHistory = {}, contributions = [], positions = [], prices = {}, incomeLogs = [] }) {
   const [modal, setModal] = useState(null)
   // Benchmark timing: unclamped buys the index on each contribution date ("what if
   // I'd indexed every deposit"); clamped defers pre-first-trade deposits to the
@@ -297,6 +297,31 @@ export default function Dashboard({ account = 'ira', trades, spyData = {}, index
   // server-side because it joins holdings against per-symbol price history.
   const [timeline, setTimeline] = useState(null)
   const [timelineMode, setTimelineMode] = useState('value')
+  // Comparison funds drawn on the charts; remembered across visits.
+  const [shownFunds, setShownFunds] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('cirrus-funds'))
+      if (Array.isArray(saved)) return saved.filter(s => BENCHMARK_SYMS.includes(s))
+    } catch {}
+    return DEFAULT_BENCHMARKS
+  })
+  const toggleFund = sym => setShownFunds(prev => {
+    const next = prev.includes(sym) ? prev.filter(s => s !== sym) : [...prev, sym]
+    localStorage.setItem('cirrus-funds', JSON.stringify(next))
+    return next
+  })
+  const fundToggles = (
+    <div className="bench-toggle" role="group" aria-label="Comparison funds">
+      {BENCHMARK_SYMS.map(sym => {
+        const on = shownFunds.includes(sym)
+        return (
+          <button key={sym} type="button" className={on ? 'active' : undefined} aria-pressed={on}
+                  style={on ? { color: INDEX_COLORS[sym] } : undefined}
+                  onClick={() => toggleFund(sym)} title={`${on ? 'Hide' : 'Show'} ${sym}`}>{sym}</button>
+        )
+      })}
+    </div>
+  )
   useEffect(() => {
     let live = true
     setTimeline(null)
@@ -742,11 +767,7 @@ export default function Dashboard({ account = 'ira', trades, spyData = {}, index
             : <>each deposit buys on its own date</>}
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12 }}>
-          {[
-            { sym: 'SPY', history: spyData },
-            { sym: 'RSP', history: indexHistory.RSP },
-            { sym: 'QQQ', history: indexHistory.QQQ },
-          ].map(({ sym, history }) => {
+          {BENCHMARK_SYMS.map(sym => ({ sym, history: (sym === 'SPY' ? spyData : indexHistory[sym]) ?? {} })).map(({ sym, history }) => {
             const price    = indexPrices[sym]
             const simValue = simulateFundValue(history, price)
             const diff     = simValue != null ? r2(portfolioValue - simValue) : null
@@ -777,6 +798,8 @@ export default function Dashboard({ account = 'ira', trades, spyData = {}, index
       <div className="dash-section">
         <div className="section-head">
           <SectionLabel>Performance Over Time</SectionLabel>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {fundToggles}
           <div className="bench-toggle" role="group" aria-label="Chart units">
             <button type="button" className={timelineMode === 'value' ? 'active' : undefined}
                     aria-pressed={timelineMode === 'value'}
@@ -787,6 +810,7 @@ export default function Dashboard({ account = 'ira', trades, spyData = {}, index
                     onClick={() => setTimelineMode('growth')}
                     title="Time-weighted return — deposits removed, so only performance shows">Return %</button>
           </div>
+          </div>
         </div>
         <div className="section-note">
           {timelineMode === 'growth'
@@ -796,7 +820,7 @@ export default function Dashboard({ account = 'ira', trades, spyData = {}, index
         {timeline === null
           ? <div style={{ height: 300, display: 'grid', placeItems: 'center', color: 'var(--t3)', fontSize: 13 }}>loading…</div>
           : timeline.series?.length
-            ? <PortfolioTimeSeries series={timeline.series} benchmarks={timeline.benchmarks} mode={timelineMode} />
+            ? <PortfolioTimeSeries series={timeline.series} benchmarks={timeline.benchmarks} mode={timelineMode} shown={shownFunds} />
             : <div style={{ height: 300, display: 'grid', placeItems: 'center', color: 'var(--t3)', fontSize: 13 }}>no history yet</div>}
       </div>
 
@@ -847,9 +871,12 @@ export default function Dashboard({ account = 'ira', trades, spyData = {}, index
 
       {/* ── Equity Curve ── */}
       <div className="dash-section">
-        <SectionLabel>Equity Curve — Total Gain (realized + open)</SectionLabel>
+        <div className="section-head">
+          <SectionLabel>Equity Curve — Total Gain (realized + open)</SectionLabel>
+          {fundToggles}
+        </div>
         <div className="chart-full">
-          <EquityCurve account={account} trades={trades} spyData={spyData} contributions={contributions} indexHistory={indexHistory} positions={positions} holdingsHistory={holdingsHistory} prices={prices} clamped={clamped} />
+          <EquityCurve account={account} trades={trades} spyData={spyData} contributions={contributions} indexHistory={indexHistory} positions={positions} holdingsHistory={holdingsHistory} prices={prices} clamped={clamped} shown={shownFunds} />
         </div>
       </div>
 
