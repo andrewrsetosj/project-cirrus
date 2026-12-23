@@ -180,7 +180,7 @@ function unrealizedAt(date, positions, trades, holdingsHistory) {
   return r2(sum)
 }
 
-function buildFundLine(history, contributions, sorted, startDate, clamped) {
+function buildFundLine(history, contributions, dates, startDate, clamped) {
   if (!Object.keys(history).length) return null
   const tranches = contributions
     .map(c => {
@@ -191,10 +191,10 @@ function buildFundLine(history, contributions, sorted, startDate, clamped) {
     .filter(Boolean)
   if (!tranches.length) return null
 
-  const line = sorted.map(t => {
-    const priceNow = lookupPrice(history, t.close_date)
+  const line = dates.map(date => {
+    const priceNow = lookupPrice(history, date)
     if (!priceNow) return null
-    const active = tranches.filter(tr => tr.date <= t.close_date)
+    const active = tranches.filter(tr => tr.date <= date)
     if (!active.length) return null
     const value    = r2(active.reduce((s, tr) => s + tr.shares * priceNow, 0))
     const costSoFar = r2(active.reduce((s, tr) => s + tr.cost, 0))
@@ -204,7 +204,7 @@ function buildFundLine(history, contributions, sorted, startDate, clamped) {
 }
 
 export function EquityCurve({ account = 'ira', trades, spyData = {}, contributions = [], indexHistory = {},
-                              positions = [], holdingsHistory = {}, clamped = false }) {
+                              positions = [], holdingsHistory = {}, prices = {}, clamped = false }) {
   const isAll = account === 'all'
   const sorted = [...trades].sort((a, b) =>
     a.close_date < b.close_date ? -1 : a.close_date > b.close_date ? 1 : a.id - b.id
@@ -225,8 +225,22 @@ export function EquityCurve({ account = 'ira', trades, spyData = {}, contributio
   })
   const tradeLabels = sorted.map(t => `${t.symbol} · ${t.close_date}`)
 
-  const data   = [0, 0, ...tradeData]
-  const labels = [`Creation · ${accountDate}`, `Start · ${firstInvestDate ?? accountDate}`, ...tradeLabels]
+  // The points above sit on sale dates, so without this the line would stop at
+  // the last sale's closing prices. End it at today, open lots at live prices
+  // (falling back to the latest close for any symbol without a quote yet).
+  const today = new Date().toLocaleDateString('en-CA')   // local YYYY-MM-DD
+  const closes = holdingsHistory.closes ?? {}
+  const splits = holdingsHistory.splits ?? {}
+  const openNow = r2(positions.reduce((sum, p) => {
+    const price = prices[p.symbol] ?? lookupPrice(closes[p.symbol] ?? {}, today)
+    return price != null ? sum + price * sharesInCurrentTerms(p, splits[p.symbol]) - p.total_buy : sum
+  }, 0))
+  const showToday = sorted.length > 0
+  const pointDates = [...sorted.map(t => t.close_date), ...(showToday ? [today] : [])]
+
+  const data   = [0, 0, ...tradeData, ...(showToday ? [r2(cum + openNow)] : [])]
+  const labels = [`Creation · ${accountDate}`, `Start · ${firstInvestDate ?? accountDate}`, ...tradeLabels,
+                  ...(showToday ? [`Today · ${today}`] : [])]
 
   const color = data[data.length - 1] >= 0 ? CYAN : LOSS_B
   const lineLabel = isAll ? 'Total' : 'Portfolio'
@@ -237,7 +251,7 @@ export function EquityCurve({ account = 'ira', trades, spyData = {}, contributio
         { sym: 'RSP', history: indexHistory.RSP ?? {} },
         { sym: 'QQQ', history: indexHistory.QQQ ?? {} },
       ].flatMap(({ sym, history }) => {
-        const line = buildFundLine(history, contributions, sorted, firstInvestDate, clamped)
+        const line = buildFundLine(history, contributions, pointDates, firstInvestDate, clamped)
         if (!line) return []
         return [{
           label: sym,

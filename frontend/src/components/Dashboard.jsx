@@ -849,7 +849,7 @@ export default function Dashboard({ account = 'ira', trades, spyData = {}, index
       <div className="dash-section">
         <SectionLabel>Equity Curve — Total Gain (realized + open)</SectionLabel>
         <div className="chart-full">
-          <EquityCurve account={account} trades={trades} spyData={spyData} contributions={contributions} indexHistory={indexHistory} positions={positions} holdingsHistory={holdingsHistory} clamped={clamped} />
+          <EquityCurve account={account} trades={trades} spyData={spyData} contributions={contributions} indexHistory={indexHistory} positions={positions} holdingsHistory={holdingsHistory} prices={prices} clamped={clamped} />
         </div>
       </div>
 
