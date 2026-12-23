@@ -3,5 +3,8 @@ cd "$(dirname "$0")"
 echo "Building frontend..."
 cd frontend && npm run build && cd ..
 lsof -ti:8080 | xargs kill -9 2>/dev/null
-(sleep 1 && open http://localhost:8080) &
+# Open the browser once the server answers (a cold start can take several
+# seconds), giving up after 60s if it never comes up.
+(curl -s -o /dev/null --retry 300 --retry-delay 1 --retry-max-time 60 --retry-connrefused http://localhost:8080 \
+  && open http://localhost:8080) &
 exec ./venv/bin/python app.py
