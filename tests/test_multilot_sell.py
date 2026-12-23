@@ -146,3 +146,127 @@ def test_bad_method_rejected(make_position, sell_symbol):
     resp = sell_symbol(symbol='IBM', shares='1', total_sell='100', method='hifo')
     assert resp.status_code == 400
     assert 'method' in resp.get_json()['error']
+
+
+# ── specific lot first, spillover from the rest ──────────────────────────────
+
+def _sell_lot(client, lot_id, shares, total_sell, symbol='AAPL', close_date='2026-03-01', **extra):
+    return client.post('/positions/sell', json={
+        'symbol': symbol, 'lot_id': lot_id, 'shares': str(shares),
+        'total_sell': str(total_sell), 'close_date': close_date, **extra})
+
+
+def test_specific_lot_sale_larger_than_the_lot_spills_into_oldest_other_lot(make_position, client):
+    """Selling 30 against a 29.979-share lot: the broker takes the last 0.021
+    from another lot, so Cirrus must too instead of refusing the sale."""
+    oldest = make_position(symbol='AAPL', open_date='2026-01-02', shares='10', total_buy='2000')
+    middle = make_position(symbol='AAPL', open_date='2026-01-05', shares='5', total_buy='1100')
+    chosen = make_position(symbol='AAPL', open_date='2026-01-09', shares='29.979', total_buy='6595.38')
+
+    resp = _sell_lot(client, chosen['id'], 30, 7500)
+
+    assert resp.status_code == 201, resp.get_json()
+    trades = resp.get_json()
+    assert [(t['open_date'], t['shares']) for t in trades] == [
+        ('2026-01-09', 29.979),       # the chosen lot, in full
+        ('2026-01-02', 0.021),        # the excess, from the oldest remaining lot
+    ]
+    assert round(sum(t['total_sell'] for t in trades), 2) == 7500.0
+    left = {p['id']: p['shares'] for p in client.get('/positions').get_json()}
+    assert left == {oldest['id']: 9.979, middle['id']: 5}
+
+
+def test_specific_lot_sale_within_the_lot_touches_no_other_lot(make_position, client):
+    other  = make_position(symbol='AAPL', open_date='2026-01-02', shares='10', total_buy='2000')
+    chosen = make_position(symbol='AAPL', open_date='2026-01-09', shares='20', total_buy='4400')
+
+    resp = _sell_lot(client, chosen['id'], 8, 2000)
+
+    assert [t['open_date'] for t in resp.get_json()] == ['2026-01-09']
+    left = {p['id']: p['shares'] for p in client.get('/positions').get_json()}
+    assert left == {other['id']: 10, chosen['id']: 12}
+
+
+def test_spillover_stays_inside_the_lots_account(make_position, client):
+    make_position(symbol='AAPL', open_date='2026-01-02', shares='10', total_buy='2000', account='ira')
+    chosen = make_position(symbol='AAPL', open_date='2026-01-09', shares='5', total_buy='1100',
+                           account='brokerage')
+
+    resp = _sell_lot(client, chosen['id'], 6, 1500)                   # only 5 in brokerage
+
+    assert resp.status_code == 400
+    assert client.get('/trades').get_json() == []
+
+
+def test_lot_id_for_another_symbol_is_rejected(make_position, client):
+    msft = make_position(symbol='MSFT', shares='5', total_buy='2000')
+    make_position(symbol='AAPL', shares='5', total_buy='1000')
+
+    assert _sell_lot(client, msft['id'], 1, 200, symbol='AAPL').status_code == 404
+
+
+# ── automatic split restatement ──────────────────────────────────────────────
+
+def _record_split(db, symbol, date, ratio):
+    conn = db()
+    conn.execute('INSERT INTO market_splits (symbol, date, ratio) VALUES (?, ?, ?)', (symbol, date, ratio))
+    conn.commit()
+    conn.close()
+
+
+def _backdate(db, pos_id, open_date):
+    """Positions entered through the API count as already restated; this makes
+    one look recorded on its purchase day, as imported or pre-existing lots are."""
+    conn = db()
+    conn.execute('UPDATE open_positions SET open_date = ?, shares_as_of = NULL WHERE id = ?', (open_date, pos_id))
+    conn.commit()
+    conn.close()
+
+
+def test_open_lot_is_restated_for_a_split_after_it_was_recorded(make_position, client, db):
+    lot = make_position(symbol='SNDK', shares='7.386', total_buy='10797.22', account='brokerage')
+    _backdate(db, lot['id'], '2026-10-13')
+    _record_split(db, 'SNDK', '2026-11-20', 8.0)
+
+    [p] = client.get('/positions').get_json()
+
+    assert p['shares'] == 59.088                     # 7.386 * 8
+    assert p['total_buy'] == 10797.22                # cost basis unchanged
+    assert p['open_date'] == '2026-10-13'            # holding period unchanged
+    assert p['shares_as_of'] == '2026-11-20'
+    [again] = client.get('/positions').get_json()    # applied once, not every read
+    assert again['shares'] == 59.088
+
+
+def test_lot_entered_after_a_split_is_taken_as_already_restated(make_position, client, db):
+    _record_split(db, 'SNDK', '2026-11-20', 8.0)
+    # typed in from the broker's (already restated) view, backdated to purchase
+    make_position(symbol='SNDK', open_date='2026-10-13', shares='59.088', total_buy='10797.22')
+
+    [p] = client.get('/positions').get_json()
+
+    assert p['shares'] == 59.088
+
+
+def test_selling_uses_post_split_share_counts(make_position, client, db):
+    lot = make_position(symbol='SNDK', shares='7.386', total_buy='10797.22')
+    _backdate(db, lot['id'], '2026-10-13')
+    _record_split(db, 'SNDK', '2026-11-20', 8.0)
+
+    resp = client.post(f'/positions/{lot["id"]}/close',
+                       json={'shares': '59.088', 'total_sell': '5191.47', 'close_date': '2026-12-08'})
+
+    assert resp.status_code == 201, resp.get_json()
+    t = resp.get_json()
+    assert (t['shares'], t['total_buy'], t['open_date']) == (59.088, 10797.22, '2026-10-13')
+    assert client.get('/positions').get_json() == []
+
+
+def test_future_split_is_not_applied_early(make_position, client, db):
+    lot = make_position(symbol='X', shares='10', total_buy='1000')
+    _backdate(db, lot['id'], '2026-01-02')
+    _record_split(db, 'X', '2999-01-01', 2.0)
+
+    [p] = client.get('/positions').get_json()
+
+    assert p['shares'] == 10

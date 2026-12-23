@@ -490,6 +490,11 @@ def sell_symbol():
     consumed writes its own trade row, preserving that lot's open_date so
     days-held and CAGR stay correct per lot. The whole fan-out is one
     transaction, so a failure part-way cannot leave the ledger half-closed.
+
+    `lot_id` names a specific lot to sell first, as a broker's specific-lot sale
+    does. When the sale is larger than that lot (selling 30 against a 29.979-share
+    lot), the remainder comes from the symbol's other lots in that account, in
+    `method` order, rather than the sale being refused.
     """
     data = request.get_json(silent=True) or {}
     required = ('symbol', 'close_date', 'shares', 'total_sell')
@@ -512,7 +517,24 @@ def sell_symbol():
     symbol = data['symbol'].upper()
     acct = (data.get('account') or '').lower()
 
+    lead_id = data.get('lot_id')
+    if lead_id not in (None, ''):
+        try:
+            lead_id = int(lead_id)
+        except (TypeError, ValueError):
+            return jsonify({'error': 'lot_id must be an integer'}), 400
+    else:
+        lead_id = None
+
     conn = get_db()
+    _apply_splits(conn)     # match the broker: sell against post-split share counts
+    if lead_id is not None:
+        lead = conn.execute('SELECT * FROM open_positions WHERE id = ?', (lead_id,)).fetchone()
+        if not lead or lead['symbol'] != symbol:
+            conn.close()
+            return jsonify({'error': f'No open {symbol} lot #{lead_id}'}), 404
+        # the lot's own account is the sale's account; the spillover stays in it
+        acct = lead['account']
     # Oldest lot first; id breaks ties between lots opened the same day.
     if acct in ACCOUNTS:
         rows = conn.execute(
@@ -526,8 +548,16 @@ def sell_symbol():
     if not lots:
         conn.close()
         return jsonify({'error': f'No open {symbol} position'}), 404
+    # One sale happens in one account; matching across both would book part of
+    # it against the other account's lots.
+    if len({lot['account'] for lot in lots}) > 1:
+        conn.close()
+        return jsonify({'error': f'{symbol} is open in more than one account; specify account'}), 400
     if method == 'lifo':
         lots.reverse()
+    if lead_id is not None:
+        lots = ([lot for lot in lots if lot['id'] == lead_id] +
+                [lot for lot in lots if lot['id'] != lead_id])
 
     # Compare with tolerance: share counts are floats, so a total held that lands
     # at 17.369999999999997 must still accept a sell of 17.37.

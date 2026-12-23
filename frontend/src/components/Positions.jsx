@@ -177,7 +177,11 @@ function EditPositionRow({ position, colSpan, onSave, onCancel }) {
 
 // ── Close Position inline form ────────────────────────────────────────────────
 
-function CloseFormRow({ position, colSpan, onClose, onCancel }) {
+// `lots` is every open lot of this symbol in this account, oldest first. A
+// broker's specific-lot sale can be larger than the chosen lot (30 shares against
+// a 29.979-share lot); the excess then comes from the other lots, oldest first,
+// so this form accepts up to the account's whole holding and spills over.
+function CloseFormRow({ position, lots = [position], colSpan, onClose, onSell, onCancel }) {
   const [closeDate, setCloseDate] = useState(todayStr())
   const [shares, setShares]       = useState(String(position.shares))
   const [totalSell, setTotalSell] = useState('')
@@ -185,19 +189,37 @@ function CloseFormRow({ position, colSpan, onClose, onCancel }) {
 
   // Share counts are floats, so compare with a tolerance: selling 0.972 out of a
   // position stored as 0.9719999999999995 is a full close, not an overflow.
-  const maxShares   = r8(position.shares)
+  const lotShares   = r8(position.shares)
+  const maxShares   = r8(lots.reduce((s, p) => s + p.shares, 0))
   const sellShares  = parseFloat(shares) || 0
-  const isPartial   = sellShares > 0 && maxShares - sellShares > SHARE_EPS
+  const spills      = sellShares - lotShares > SHARE_EPS
+  const isPartial   = sellShares > 0 && lotShares - sellShares > SHARE_EPS
   const remaining   = Math.round((position.shares - sellShares) * 1e6) / 1e6
+  const proceeds    = parseFloat(totalSell) || 0
+  const ordered     = [position, ...lots.filter(p => p.id !== position.id)]
+  const splits      = spills && proceeds > 0 && sellShares - maxShares <= SHARE_EPS
+    ? allocateLots(ordered, Math.min(sellShares, maxShares), proceeds, 'fifo')
+    : []
 
   const handleSubmit = async e => {
     e.preventDefault()
     setError('')
     if (sellShares <= 0 || sellShares - maxShares > SHARE_EPS) {
-      setError(`Shares must be between 1 and ${maxShares}`)
+      setError(lots.length > 1
+        ? `Shares must be more than 0 and at most ${maxShares} (all ${position.symbol} lots in this account)`
+        : `Shares must be more than 0 and at most ${maxShares}`)
       return
     }
-    const err = await onClose(position.id, { close_date: closeDate, total_sell: totalSell, shares: sellShares })
+    const err = spills
+      ? await onSell({
+          symbol:     position.symbol,
+          account:    position.account ?? 'ira',
+          lot_id:     position.id,
+          close_date: closeDate,
+          shares:     sellShares,
+          total_sell: totalSell,
+        })
+      : await onClose(position.id, { close_date: closeDate, total_sell: totalSell, shares: sellShares })
     if (err) setError(err)
   }
 
@@ -227,9 +249,19 @@ function CloseFormRow({ position, colSpan, onClose, onCancel }) {
               {remaining} sh will remain open
             </span>
           )}
+          {spills && (
+            <div style={{ display: 'flex', gap: 14, fontSize: 11, color: 'var(--t2)', alignItems: 'center', flexWrap: 'wrap' }}>
+              <span>{r8(sellShares - lotShares)} sh over this lot will come from the oldest other lots</span>
+              {splits.map(({ lot, take, amount }) => (
+                <span key={lot.id}>
+                  #{lot.id} ({take} of {lot.shares} sh): <span style={{ color: 'var(--t1)' }}>{fmtDollar(amount)}</span>
+                </span>
+              ))}
+            </div>
+          )}
           {error && <span className="form-error">{error}</span>}
           <button type="submit" className="btn btn-primary" style={{ padding: '6px 14px', fontSize: 11 }}>
-            {isPartial ? 'Confirm Partial Close' : 'Confirm Close'}
+            {spills ? 'Confirm Close + Spillover' : isPartial ? 'Confirm Partial Close' : 'Confirm Close'}
           </button>
           <button type="button" className="btn btn-ghost" style={{ padding: '6px 12px', fontSize: 11 }} onClick={onCancel}>Cancel</button>
         </form>
@@ -479,7 +511,7 @@ export default function Positions({ positions, prices, pricesLoading, onRefreshP
 
   const handleSell = async data => {
     const err = await onSell(data)
-    if (!err) setSellingKey(null)
+    if (!err) { setSellingKey(null); setClosingId(null) }
     return err
   }
 
@@ -614,8 +646,8 @@ export default function Positions({ positions, prices, pricesLoading, onRefreshP
                       onSave={handleSave} onCancel={() => setEditingId(null)} />
                   )}
                   {!isMulti && closingId === lot.id && (
-                    <CloseFormRow position={lot} colSpan={COLS + 1}
-                      onClose={handleClose} onCancel={() => setClosingId(null)} />
+                    <CloseFormRow position={lot} lots={g.lots} colSpan={COLS + 1}
+                      onClose={handleClose} onSell={handleSell} onCancel={() => setClosingId(null)} />
                   )}
 
                   {/* Drilldown: the individual lots behind the rollup */}
@@ -652,8 +684,8 @@ export default function Positions({ positions, prices, pricesLoading, onRefreshP
                             onSave={handleSave} onCancel={() => setEditingId(null)} />
                         )}
                         {closingId === p.id && (
-                          <CloseFormRow position={p} colSpan={COLS + 1}
-                            onClose={handleClose} onCancel={() => setClosingId(null)} />
+                          <CloseFormRow position={p} lots={g.lots} colSpan={COLS + 1}
+                            onClose={handleClose} onSell={handleSell} onCancel={() => setClosingId(null)} />
                         )}
                       </React.Fragment>
                     )
