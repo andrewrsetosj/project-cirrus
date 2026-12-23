@@ -699,6 +699,9 @@ def _chart_price(sym):
     except Exception:
         return None
 
+_STALE_AFTER = 7 * 86400   # a week: past any weekend or holiday closure
+
+
 def _spark_batch(syms):
     """Fetch up to 20 symbols via spark API. Uses regularMarketChangePercent from meta
     when present; falls back to computing from the unadjusted time-series closes."""
@@ -728,6 +731,12 @@ def _spark_batch(syms):
                 change_pct = round((price - prev) / prev * 100, 2) if prev else 0.0
 
             result[sym] = {'price': round(price, 2), 'change_pct': change_pct}
+            # A symbol that stopped trading (bought out, merged, delisted) keeps
+            # serving its last price; flag it rather than show a frozen quote as live.
+            traded = meta.get('regularMarketTime')
+            if traded:
+                result[sym]['last_trade'] = _dt.fromtimestamp(traded).date().isoformat()
+                result[sym]['stale'] = _time.time() - traded > _STALE_AFTER
         return result
     except Exception:
         return {}

@@ -3,6 +3,12 @@ import Markdown from 'react-markdown'
 
 // ── Stock name lookup ─────────────────────────────────────────────────────────
 const N = {
+  // Added Dec 2026
+  ANT:'Anthropic', SPCX:'SpaceX', SNDK:'Sandisk', FIG:'Figma', NOK:'Nokia', YELP:'Yelp',
+  ARM:'Arm Holdings', KLAC:'KLA', TER:'Teradyne', ALAB:'Astera Labs', CBRS:'Cerebras',
+  ANET:'Arista Networks', CIEN:'Ciena', COHR:'Coherent', LITE:'Lumentum', GLW:'Corning', CLS:'Celestica',
+  VRT:'Vertiv', CEG:'Constellation Energy', VST:'Vistra', GEV:'GE Vernova', NRG:'NRG Energy',
+  CCJ:'Cameco', OKLO:'Oklo', SMR:'NuScale Power',
   // Mega Cap / FAANG+
   AAPL:'Apple', MSFT:'Microsoft', NVDA:'Nvidia', GOOGL:'Alphabet', META:'Meta Platforms',
   AMZN:'Amazon', TSLA:'Tesla', ORCL:'Oracle', NFLX:'Netflix', ADBE:'Adobe', IBM:'IBM',
@@ -12,8 +18,7 @@ const N = {
   // Semiconductors
   TSM:'TSMC', AMD:'AMD', INTC:'Intel', AVGO:'Broadcom', QCOM:'Qualcomm',
   MU:'Micron', AMAT:'Applied Materials', LRCX:'Lam Research', ASML:'ASML', TXN:'Texas Instruments',
-  MCHP:'Microchip Technology', ON:'ON Semiconductor', SWKS:'Skyworks Solutions', QRVO:'Qorvo',
-  MPWR:'Monolithic Power', ADI:'Analog Devices', CRUS:'Cirrus Logic', WOLF:'Wolfspeed',
+  MCHP:'Microchip Technology', ON:'ON Semiconductor', SWKS:'Skyworks Solutions', MPWR:'Monolithic Power', ADI:'Analog Devices', CRUS:'Cirrus Logic', WOLF:'Wolfspeed',
   // Cybersecurity
   CRWD:'CrowdStrike', PANW:'Palo Alto Networks', FTNT:'Fortinet', ZS:'Zscaler',
   NET:'Cloudflare', OKTA:'Okta', S:'SentinelOne', TENB:'Tenable', VRNS:'Varonis',
@@ -89,7 +94,7 @@ const N = {
   SLB:'Schlumberger', PSX:'Phillips 66', MPC:'Marathon Petroleum',
   EOG:'EOG Resources', HAL:'Halliburton', KMI:'Kinder Morgan', WMB:'Williams Companies',
   DVN:'Devon Energy', FANG:'Diamondback Energy', EQT:'EQT Corp', APA:'APA Corp',
-  CTRA:'Coterra Energy', BKR:'Baker Hughes', VLO:'Valero Energy', NOV:'NOV Inc',
+  BKR:'Baker Hughes', VLO:'Valero Energy', NOV:'NOV Inc',
   TRGP:'Targa Resources', ET:'Energy Transfer', EPD:'Enterprise Products',
   // Utilities
   NEE:'NextEra Energy', DUK:'Duke Energy', SO:'Southern Company', D:'Dominion Energy',
@@ -121,11 +126,11 @@ const N = {
   TDG:'TransDigm', AXON:'Axon Enterprise', KTOS:'Kratos Defense',
   HEI:'HEICO', TXT:'Textron', DRS:'Leonardo DRS', TDY:'Teledyne Technologies',
   // Media & Streaming
-  DIS:'Disney', CMCSA:'Comcast', SPOT:'Spotify', PSKY:'Paramount Sky Dance',
-  WBD:'Warner Bros Discovery', FOXA:'Fox Corp', TTD:'The Trade Desk', ROKU:'Roku',
+  DIS:'Disney', CMCSA:'Comcast', SPOT:'Spotify', SKYD:'Skydance',
+  VMRK:'Vivmark Residential', FOXA:'Fox Corp', TTD:'The Trade Desk', QXO:'QXO',
   SIRI:'Sirius XM', WMG:'Warner Music', IMAX:'IMAX Corp',
   // Gaming & Casinos
-  EA:'Electronic Arts', TTWO:'Take-Two Interactive', RBLX:'Roblox',
+  TTWO:'Take-Two Interactive', RBLX:'Roblox',
   NTDOY:'Nintendo', SONY:'Sony Group', U:'Unity Software', NTES:'NetEase', PENN:'Penn Entertainment',
   LVS:'Las Vegas Sands', WYNN:'Wynn Resorts', MGM:'MGM Resorts', CZR:'Caesars Entertainment', DKNG:'DraftKings',
   // Telecom
@@ -152,13 +157,13 @@ const N = {
   CTVA:'Corteva', CF:'CF Industries', FMC:'FMC Corp', AGCO:'AGCO', ICL:'ICL Group',
   // Home Building & Construction
   DHI:'D.R. Horton', LEN:'Lennar', PHM:'PulteGroup', NVR:'NVR Inc', TOL:'Toll Brothers',
-  KBH:'KB Home', MHO:'M/I Homes', BLD:'TopBuild', TREX:'Trex Company',
+  KBH:'KB Home', MHO:'M/I Homes', TREX:'Trex Company',
   VMC:'Vulcan Materials', MLM:'Martin Marietta Materials',
   // REITs
   PLD:'Prologis', EQIX:'Equinix', O:'Realty Income', SPG:'Simon Property',
   VICI:'VICI Properties', WELL:'Welltower', DLR:'Digital Realty',
   IRM:'Iron Mountain', WY:'Weyerhaeuser', ARE:'Alexandria Real Estate',
-  EQR:'Equity Residential', AVB:'AvalonBay Communities', UDR:'UDR Inc', CPT:'Camden Property',
+  UDR:'UDR Inc', CPT:'Camden Property',
   MAA:'Mid-America Apartment', AMH:'American Homes 4 Rent', INVH:'Invitation Homes',
   NNN:'National Retail Properties', KIM:'Kimco Realty', REG:'Regency Centers',
   STAG:'STAG Industrial', REXR:'Rexford Industrial', FR:'First Industrial', EGP:'EastGroup Properties', COLD:'Americold',
@@ -176,12 +181,12 @@ const INDUSTRIES = [
   {
     id:'ai', color:'#6d28d9', icon:'◉', name:'AI & Machine Learning',
     desc:'Pure-play AI: compute, inference, software, quantum',
-    stocks:['NVDA','PLTR','APP','SMCI','DELL','HPE','AI','SOUN','BBAI','IONQ','MRVL'],
+    stocks:['NVDA','PLTR','APP','SMCI','DELL','HPE','AI','SOUN','BBAI','IONQ','MRVL','ANT','CBRS','ANET','CIEN','COHR','LITE','GLW','CLS'],
   },
   {
     id:'semis', color:'#2563eb', icon:'◎', name:'Semiconductors',
     desc:'Chipmakers powering AI, mobile, data centers, and cloud',
-    stocks:['TSM','NVDA','AMD','INTC','AVGO','QCOM','MU','AMAT','LRCX','ASML','TXN','MCHP','ON','SWKS','QRVO','MPWR','ADI','CRUS','WOLF'],
+    stocks:['TSM','NVDA','AMD','INTC','AVGO','QCOM','MU','AMAT','LRCX','ASML','TXN','MCHP','ON','SWKS','MPWR','ADI','CRUS','WOLF','SNDK','ARM','KLAC','TER','ALAB'],
   },
   {
     id:'cyber', color:'#059669', icon:'◌', name:'Cybersecurity',
@@ -196,7 +201,7 @@ const INDUSTRIES = [
   {
     id:'software', color:'#0e7490', icon:'▥', name:'Software & Dev Tools',
     desc:'Design, EDA, collaboration, workforce, and vertical SaaS',
-    stocks:['CSCO','CDNS','SNPS','ADSK','PTC','ZM','TEAM','DOCU','PCTY','PAYC','MANH','VEEV'],
+    stocks:['CSCO','CDNS','SNPS','ADSK','PTC','ZM','TEAM','FIG','DOCU','PCTY','PAYC','MANH','VEEV'],
   },
   {
     id:'itsvcs', color:'#155e75', icon:'▤', name:'Enterprise Tech & IT Services',
@@ -206,7 +211,7 @@ const INDUSTRIES = [
   {
     id:'social', color:'#be185d', icon:'◉', name:'Social Media & Global Internet',
     desc:'Social platforms, global e-commerce, and search giants',
-    stocks:['META','SNAP','PINS','RDDT','MTCH','BABA','JD','BIDU','PDD','MELI','SE'],
+    stocks:['META','SNAP','PINS','RDDT','MTCH','YELP','BABA','JD','BIDU','PDD','MELI','SE'],
   },
   {
     id:'beverages', color:'#d97706', icon:'◐', name:'Beverages',
@@ -266,7 +271,12 @@ const INDUSTRIES = [
   {
     id:'energy', color:'#b45309', icon:'◑', name:'Energy',
     desc:'Oil & gas majors, refiners, pipelines, oilfield services',
-    stocks:['XOM','CVX','COP','OXY','SLB','PSX','MPC','EOG','HAL','KMI','WMB','DVN','FANG','EQT','APA','CTRA','BKR','VLO','NOV','TRGP','ET','EPD'],
+    stocks:['XOM','CVX','COP','OXY','SLB','PSX','MPC','EOG','HAL','KMI','WMB','DVN','FANG','EQT','APA','BKR','VLO','NOV','TRGP','ET','EPD'],
+  },
+  {
+    id:'aipower', color:'#c2410c', icon:'◒', name:'Power & AI Infrastructure',
+    desc:'Electricity, nuclear and data-center power for the AI build-out',
+    stocks:['CEG','VST','GEV','NRG','VRT','CCJ','OKLO','SMR'],
   },
   {
     id:'utilities', color:'#854d0e', icon:'○', name:'Utilities',
@@ -291,7 +301,7 @@ const INDUSTRIES = [
   {
     id:'space', color:'#7e22ce', icon:'◎', name:'Space & Emerging Tech',
     desc:'Launch vehicles, satellite internet, urban air mobility',
-    stocks:['RKLB','ASTS','LUNR','JOBY','ACHR'],
+    stocks:['SPCX','RKLB','ASTS','LUNR','JOBY','ACHR'],
   },
   {
     id:'defense', color:'#475569', icon:'◀', name:'Aerospace & Defense',
@@ -301,17 +311,17 @@ const INDUSTRIES = [
   {
     id:'media', color:'#db2777', icon:'▶', name:'Media & Streaming',
     desc:'Streaming platforms, content studios, advertising tech',
-    stocks:['NFLX','DIS','CMCSA','SPOT','PSKY','WBD','FOXA','TTD','ROKU','SIRI','WMG','IMAX'],
+    stocks:['NFLX','DIS','CMCSA','SPOT','SKYD','FOXA','TTD','SIRI','WMG','IMAX'],
   },
   {
     id:'gaming', color:'#9333ea', icon:'▷', name:'Gaming & Casinos',
     desc:'Game studios, gaming platforms, sports betting, casinos',
-    stocks:['EA','TTWO','RBLX','NTDOY','SONY','U','NTES','PENN','LVS','WYNN','MGM','CZR','DKNG'],
+    stocks:['TTWO','RBLX','NTDOY','SONY','U','NTES','PENN','LVS','WYNN','MGM','CZR','DKNG'],
   },
   {
     id:'telecom', color:'#4f46e5', icon:'○', name:'Telecommunications',
     desc:'Wireless carriers, fiber internet, cell tower infrastructure',
-    stocks:['TMUS','VZ','T','AMX','AMT','SBAC','CCI','LUMN'],
+    stocks:['TMUS','VZ','T','AMX','AMT','SBAC','CCI','LUMN','NOK'],
   },
   {
     id:'hotels', color:'#be123c', icon:'◐', name:'Hotels & Travel',
@@ -341,12 +351,12 @@ const INDUSTRIES = [
   {
     id:'homebuild', color:'#a16207', icon:'▦', name:'Home Building & Construction',
     desc:'Homebuilders, building products, and construction materials',
-    stocks:['DHI','LEN','PHM','NVR','TOL','KBH','MHO','BLD','TREX','VMC','MLM'],
+    stocks:['DHI','LEN','PHM','NVR','TOL','KBH','MHO','QXO','TREX','VMC','MLM'],
   },
   {
     id:'reit', color:'#7c8794', icon:'▦', name:'Real Estate (REITs)',
     desc:'Data centers, industrial, residential, retail, healthcare REITs',
-    stocks:['PLD','EQIX','AMT','O','SPG','VICI','WELL','DLR','IRM','WY','ARE','EQR','AVB','UDR','CPT','MAA','AMH','INVH','NNN','KIM','REG','STAG','REXR','FR','EGP','COLD'],
+    stocks:['PLD','EQIX','AMT','O','SPG','VICI','WELL','DLR','IRM','WY','ARE','VMRK','UDR','CPT','MAA','AMH','INVH','NNN','KIM','REG','STAG','REXR','FR','EGP','COLD'],
   },
   {
     id:'ecom', color:'#c026d3', icon:'◻', name:'E-Commerce & Gig Economy',
@@ -436,7 +446,7 @@ function ExplainPanel({ sym, name, price, changePct, explanation, explaining, on
 
 function IndustryCard({ industry, prices, history, loading, histLoading, checkpointedSymbols, onCheckpoint, activeSym, onAskWhy }) {
   const rows  = industry.stocks.map(sym => ({ sym, p: prices[sym], h: history[sym] }))
-  const valid = rows.filter(r => r.p?.change_pct != null)
+  const valid = rows.filter(r => r.p?.change_pct != null && !r.p.stale)
   const avg   = valid.length ? valid.reduce((s, r) => s + r.p.change_pct, 0) / valid.length : null
 
   const fmtPct = (v, isLoading) =>
@@ -473,7 +483,15 @@ function IndustryCard({ industry, prices, history, loading, histLoading, checkpo
               return (
                 <tr key={sym}>
                   <td className="sym-cell res-ticker">{sym}</td>
-                  <td className="res-name">{N[sym] || sym}</td>
+                  <td className="res-name">
+                    {N[sym] || sym}
+                    {p?.stale && (
+                      <span title={`Last traded ${p.last_trade}. Likely acquired, merged or delisted.`}
+                        style={{ marginLeft: 6, fontSize: 10, color: 'var(--amber)' }}>
+                        · no longer trading
+                      </span>
+                    )}
+                  </td>
                   <td className="r num-cell" style={{ color: 'var(--cyan)' }}>{priceStr}</td>
                   <td className={`r num-cell ${pctCls(p?.change_pct)}`}>{fmtPct(p?.change_pct, loading)}</td>
                   <td className={`r num-cell ${pctCls(h?.week_pct)}`}>{fmtPct(h?.week_pct,  histLoading)}</td>
