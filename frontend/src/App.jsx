@@ -231,6 +231,15 @@ export default function App() {
     fetchTrades(); fetchPositions(); fetchCheckpoints(); fetchContributions(); fetchIncomeLogs()
   }, [fetchTrades, fetchPositions, fetchCheckpoints, fetchContributions, fetchIncomeLogs])
 
+  // Look up stock splits for every held symbol (this asks Yahoo, so it runs
+  // after positions are already on screen) and reload if any lot was restated.
+  useEffect(() => {
+    fetch('/positions/apply-splits', { method: 'POST' })
+      .then(r => r.json())
+      .then(d => { if (d.applied?.length) fetchPositions() })
+      .catch(() => {})
+  }, [fetchPositions])
+
   useEffect(() => {
     fetch('/plaid/status')
       .then(r => r.json())

@@ -36,28 +36,36 @@ def forward_filled(history, days):
     return out
 
 
-def unadjust_splits(history, splits):
-    """Restore split-adjusted closes to the share terms actually traded.
+def next_trading_day(days, date):
+    """The first of the sorted `days` on or after `date`, or None past the end.
 
-    Yahoo restates every historical close after a split, so a pre-split close
-    comes back divided by the ratio. Trades record shares as they were bought, so
-    marking a pre-split lot against a post-split price understates it by exactly
-    that ratio — a 4:1 split makes a holding look like it lost 75%.
-
-    `splits` maps effective date -> ratio (4.0 for a 4:1). Each close is scaled by
-    the ratios of every split that took effect after it.
+    Cash events dated off the market calendar (weekends, holidays) land on the
+    next trading day; keyed by their own date they would never be counted.
     """
-    if not splits:
-        return dict(history)
-    effective = sorted(splits.items())
-    out = {}
-    for date, close in history.items():
-        factor = 1.0
-        for split_date, ratio in effective:
-            if split_date > date:
-                factor *= ratio
-        out[date] = close * factor
-    return out
+    i = bisect_left(days, date)
+    return days[i] if i < len(days) else None
+
+
+def shares_in_current_terms(lot, splits):
+    """A lot's share count restated through every split up to today.
+
+    Yahoo's closes are split-adjusted to today's share terms, so marking a lot
+    to market needs its shares in those same terms; then price * shares is the
+    lot's true value on every day, before or after a split, while it was held.
+
+    A lot's count is expressed as of a date — a closed trade's as of its sale, an
+    open lot's as of `shares_as_of` (or its open_date) — and every split after
+    that date scales it. Pricing the recorded count unscaled would make an 8:1
+    split read as an 87.5% loss.
+
+    `splits` maps effective date -> ratio (8.0 for an 8:1).
+    """
+    as_of = lot.get('close_date') or lot.get('shares_as_of') or lot['open_date']
+    factor = 1.0
+    for split_date, ratio in splits.items():
+        if split_date > as_of:
+            factor *= ratio
+    return lot['shares'] * factor
 
 
 def holdings_on(day, positions, trades):
@@ -72,25 +80,24 @@ def holdings_on(day, positions, trades):
     return held
 
 
-def build_daily_series(days, positions, trades, contributions, income, prices):
+def build_daily_series(days, positions, trades, contributions, income, prices, splits=None):
     """One row per day: value, and the parts it is built from.
 
-    `prices` maps symbol -> {date: close} and is forward-filled internally.
+    `prices` maps symbol -> {date: close}, split-adjusted to today's share terms
+    (as Yahoo serves them), and is forward-filled internally. `splits` maps
+    symbol -> {date: ratio}; lot share counts are scaled into the same terms.
     Lots whose symbol has no price yet contribute their cost basis rather than a
     market value, so an unpriced holding reads as flat instead of vanishing.
     """
     days = sorted(days)
     filled = {sym: forward_filled(hist, days) for sym, hist in prices.items()}
-
-    # Cash events dated off the market calendar (weekends, holidays) land on the
-    # next trading day; keyed by their own date they would never be counted.
-    def on_calendar(date):
-        i = bisect_left(days, date)
-        return days[i] if i < len(days) else None
+    splits = splits or {}
+    current_shares = {id(lot): shares_in_current_terms(lot, splits.get(lot['symbol']) or {})
+                      for lot in list(positions) + list(trades)}
 
     contrib_by_day, income_by_day, realized_by_day = {}, {}, {}
     def book(by_day, date, amount):
-        day = on_calendar(date)
+        day = next_trading_day(days, date)
         if day is not None:
             by_day[day] = by_day.get(day, 0.0) + amount
 
@@ -112,7 +119,7 @@ def build_daily_series(days, positions, trades, contributions, income, prices):
         for lot in holdings_on(day, positions, trades):
             cost += lot['total_buy']
             price = filled.get(lot['symbol'], {}).get(day)
-            market += price * lot['shares'] if price is not None else lot['total_buy']
+            market += price * current_shares[id(lot)] if price is not None else lot['total_buy']
 
         series.append({
             'date': day,
@@ -248,6 +255,7 @@ def simulate_fund(days, contributions, history, first_invest_date=None, clamped=
         buy_on = c['date']
         if clamped and first_invest_date and buy_on < first_invest_date:
             buy_on = first_invest_date
+        buy_on = next_trading_day(days, buy_on)
         price = filled.get(buy_on)
         if price:
             tranches.append({'date': buy_on, 'shares': c['amount'] / price,

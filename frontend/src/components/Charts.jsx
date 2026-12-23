@@ -151,15 +151,29 @@ function lookupPrice(history, dateStr) {
   return null
 }
 
+// A lot's share count restated through every split up to today, matching the
+// split-adjusted closes. Mirrors shares_in_current_terms() in analytics.py: the
+// count is as of the sale for a trade, as of shares_as_of (or open) for a lot.
+function sharesInCurrentTerms(lot, splits) {
+  const asOf = lot.close_date ?? lot.shares_as_of ?? lot.open_date
+  let factor = 1
+  for (const [date, ratio] of Object.entries(splits ?? {})) {
+    if (date > asOf) factor *= ratio
+  }
+  return lot.shares * factor
+}
+
 // Mark to market every lot still held on `date`: open positions opened by then,
 // plus trades that had opened but not yet closed. Lots whose symbol has no price
 // for that date are skipped. Returns 0 while holdingsHistory is still loading,
 // which degrades the line to realized-only rather than breaking it.
 function unrealizedAt(date, positions, trades, holdingsHistory) {
+  const closes = holdingsHistory.closes ?? {}
+  const splits = holdingsHistory.splits ?? {}
   let sum = 0
   const mark = lot => {
-    const price = lookupPrice(holdingsHistory[lot.symbol] ?? {}, date)
-    if (price != null) sum += price * lot.shares - lot.total_buy
+    const price = lookupPrice(closes[lot.symbol] ?? {}, date)
+    if (price != null) sum += price * sharesInCurrentTerms(lot, splits[lot.symbol]) - lot.total_buy
   }
   positions.forEach(p => { if (p.open_date <= date) mark(p) })
   trades.forEach(t => { if (t.open_date <= date && t.close_date > date) mark(t) })

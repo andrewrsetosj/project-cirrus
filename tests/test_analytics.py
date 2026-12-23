@@ -22,39 +22,42 @@ def test_forward_fill_omits_days_before_first_close():
     assert '2026-01-02' not in filled and filled['2026-01-07'] == 12.0
 
 
-# ── split un-adjustment ───────────────────────────────────────────────────────
+# ── splits ────────────────────────────────────────────────────────────────────
 
-def test_prices_before_a_split_are_scaled_back_to_traded_terms():
-    """CRWD's real case: bought near 572, 4:1 split, Yahoo restates history /4."""
-    history = {'2026-05-22': 165.87, '2026-07-01': 170.00, '2026-07-02': 42.00}
-    out = an.unadjust_splits(history, {'2026-07-02': 4.0})
-    assert out['2026-05-22'] == pytest.approx(663.48)   # back in pre-split dollars
-    assert out['2026-07-01'] == pytest.approx(680.00)
-    assert out['2026-07-02'] == pytest.approx(42.00)    # on/after the split, unchanged
+def test_split_before_the_lot_was_recorded_leaves_its_shares_alone():
+    lot = {'symbol': 'C', 'open_date': '2026-08-01', 'shares': 24}
+    assert an.shares_in_current_terms(lot, {'2026-07-02': 4.0}) == 24
 
 
-def test_multiple_splits_compound():
-    out = an.unadjust_splits({'2024-01-02': 10.0},
-                             {'2024-06-10': 10.0, '2026-07-02': 4.0})
-    assert out['2024-01-02'] == pytest.approx(400.0)
+def test_split_after_a_lot_was_recorded_scales_its_shares():
+    """SNDK's real case: 7.386 shares bought 10/13, then an 8:1 on 11/20."""
+    lot = {'symbol': 'SNDK', 'open_date': '2026-10-13', 'shares': 7.386}
+    assert an.shares_in_current_terms(lot, {'2026-11-20': 8.0}) == pytest.approx(59.088)
 
 
-def test_no_splits_is_a_passthrough():
-    history = {'2026-01-02': 10.0, '2026-01-05': 11.0}
-    assert an.unadjust_splits(history, {}) == history
+def test_restated_lot_is_not_scaled_again():
+    lot = {'symbol': 'SNDK', 'open_date': '2026-10-13', 'shares_as_of': '2026-11-20', 'shares': 59.088}
+    assert an.shares_in_current_terms(lot, {'2026-11-20': 8.0}) == pytest.approx(59.088)
 
 
-def test_split_unadjustment_removes_the_phantom_loss():
-    """A lot bought pre-split must not read as a 75% loss after a 4:1."""
-    positions = [{'symbol': 'C', 'open_date': '2026-01-02', 'shares': 6, 'total_buy': 3432.51}]
-    adjusted = {'C': {d: 143.02 for d in DAYS}}          # 572.09 / 4
-    corrected = {'C': an.unadjust_splits(adjusted['C'], {'2026-07-02': 4.0})}
+def test_trade_shares_are_as_of_the_sale_and_splits_compound():
+    trade = {'symbol': 'N', 'open_date': '2024-01-02', 'close_date': '2024-03-01', 'shares': 1}
+    assert an.shares_in_current_terms(trade, {'2024-06-10': 10.0, '2026-07-02': 4.0}) == 40
 
-    naive = an.build_daily_series(DAYS, positions, [], [], [], adjusted)
-    fixed = an.build_daily_series(DAYS, positions, [], [], [], corrected)
 
-    assert naive[-1]['unrealized'] == pytest.approx(-2574.39, abs=0.05)   # fictitious
-    assert fixed[-1]['unrealized'] == pytest.approx(0.0, abs=0.05)        # flat, as it should be
+def test_holding_through_a_split_shows_no_phantom_loss():
+    """Priced in split-adjusted closes, a lot held across an 8:1 split is flat
+    on both sides of it, not down 87.5% the day the split lands."""
+    days = ['2026-11-18', '2026-11-19', '2026-11-20', '2026-11-23']
+    positions = [{'symbol': 'S', 'open_date': '2026-11-18', 'shares': 2, 'total_buy': 1600.0}]
+    adjusted = {'S': {d: 100.0 for d in days}}           # 800 pre-split, /8 retroactively
+    splits = {'S': {'2026-11-20': 8.0}}
+
+    naive = an.build_daily_series(days, positions, [], [], [], adjusted)
+    fixed = an.build_daily_series(days, positions, [], [], [], adjusted, splits)
+
+    assert naive[-1]['unrealized'] == pytest.approx(-1400.0)       # fictitious
+    assert [r['unrealized'] for r in fixed] == [0.0, 0.0, 0.0, 0.0]
 
 
 # ── holdings ──────────────────────────────────────────────────────────────────
@@ -265,6 +268,16 @@ def test_fund_reports_flows_so_its_return_is_time_weighted_too():
     assert [r['flow'] for r in out] == [100.0, 0.0, 100.0, 0.0]
     # price never moved, so every time-weighted return must be zero
     assert an.daily_returns(out) == [pytest.approx(0.0)] * 3
+
+
+def test_fund_buys_a_weekend_deposit_on_the_next_trading_day():
+    # 2026-01-03 is a Saturday; the portfolio side already rolls it to Monday.
+    hist = {'2026-01-02': 10.0, '2026-01-05': 20.0, '2026-01-06': 20.0, '2026-01-07': 20.0}
+    contributions = [{'date': '2026-01-03', 'amount': 100.0}]
+    out = an.simulate_fund(DAYS, contributions, hist)
+
+    assert [r['flow'] for r in out] == [0.0, 100.0, 0.0, 0.0]
+    assert out[-1]['value'] == pytest.approx(100.0)        # 5 shares at Monday's 20
 
 
 def test_clamping_is_a_no_op_when_nothing_predates_the_first_trade():

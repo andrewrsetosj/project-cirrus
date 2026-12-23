@@ -25,6 +25,7 @@ def stub_market(app_module, monkeypatch):
                 out[sym] = {}
         return out
     monkeypatch.setattr(app_module, 'closes_for', fake_closes)
+    monkeypatch.setattr(app_module, 'splits_for', lambda symbols, start: {})
     return fake_closes
 
 

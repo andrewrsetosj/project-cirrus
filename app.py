@@ -181,6 +181,11 @@ def ensure_tables():
     mc_cols = [r[1] for r in conn.execute('PRAGMA table_info(market_cache)')]
     if 'adj_close' not in mc_cols:
         conn.execute('ALTER TABLE market_cache ADD COLUMN adj_close REAL')
+    # shares_as_of = the date a lot's share count is expressed as of. Splits after
+    # it have not been applied to the lot yet; NULL means its open_date.
+    pos_cols = [r[1] for r in conn.execute('PRAGMA table_info(open_positions)')]
+    if 'shares_as_of' not in pos_cols:
+        conn.execute('ALTER TABLE open_positions ADD COLUMN shares_as_of TEXT')
     conn.execute('''
         CREATE TABLE IF NOT EXISTS market_splits (
             symbol TEXT NOT NULL,
@@ -285,10 +290,70 @@ def delete_trade(trade_id):
 
 # ── Open positions ─────────────────────────────────────────────────────────────
 
+def _apply_splits(conn):
+    """Restate open lots for splits that took effect after their share count was
+    recorded, the way a broker does: shares times the ratio, same total cost and
+    open date. Uses only splits already in market_splits (no network); see
+    /positions/apply-splits for discovery. Returns what was applied; the caller
+    owns the commit.
+    """
+    today = _date.today().isoformat()
+    due = conn.execute('''
+        SELECT p.id, p.symbol, s.date, s.ratio
+        FROM open_positions p
+        JOIN market_splits s ON s.symbol = p.symbol
+        WHERE s.date > COALESCE(p.shares_as_of, p.open_date) AND s.date <= ?
+        ORDER BY p.id, s.date''', (today,)).fetchall()
+    # A lot spanning several splits gets each in date order; every UPDATE
+    # multiplies the share count the previous one left.
+    for r in due:
+        conn.execute(
+            'UPDATE open_positions SET shares = round(shares * ?, ?), shares_as_of = ? WHERE id = ?',
+            (r['ratio'], SHARE_DP, r['date'], r['id']))
+    return [dict(r) for r in due]
+
+
+def _entered_as_of(open_date):
+    """Share counts typed in are taken as of the day they're entered: a broker
+    shows lots already restated for any split since purchase, so a lot backdated
+    to before a split must not be split again."""
+    return max(open_date, _date.today().isoformat())
+
+
+@app.post('/positions/apply-splits')
+def apply_splits():
+    """Look up splits for every held symbol, then restate the lots they affect.
+
+    Discovery reuses the market cache: topping a symbol up detects a split as a
+    restatement of Yahoo's history and records it. Network trouble just means
+    no new splits this time — already-known ones are still applied.
+    """
+    conn = get_db()
+    held = conn.execute(
+        'SELECT symbol, min(COALESCE(shares_as_of, open_date)) since FROM open_positions GROUP BY symbol'
+    ).fetchall()
+    conn.close()
+    if held:
+        symbols = [r['symbol'] for r in held]
+        start   = min(r['since'] for r in held)
+        try:
+            closes_for(symbols, start)
+            _backfill_splits(symbols, start)
+        except Exception:
+            pass
+    conn = get_db()
+    applied = _apply_splits(conn)
+    conn.commit()
+    conn.close()
+    return jsonify({'applied': applied})
+
+
 @app.get('/positions')
 def get_positions():
     acct = account_filter()
     conn = get_db()
+    if _apply_splits(conn):
+        conn.commit()
     rows = (conn.execute('SELECT * FROM open_positions WHERE account = ? ORDER BY open_date ASC', (acct,))
             if acct else
             conn.execute('SELECT * FROM open_positions ORDER BY open_date ASC')).fetchall()
@@ -306,8 +371,9 @@ def add_position():
 
     conn = get_db()
     cur = conn.execute(
-        'INSERT INTO open_positions (symbol, open_date, shares, total_buy, account) VALUES (?,?,?,?,?)',
-        (data['symbol'].upper(), data['open_date'], parse_shares(data['shares']), parse_money(data['total_buy']), body_account(data))
+        'INSERT INTO open_positions (symbol, open_date, shares, total_buy, account, shares_as_of) VALUES (?,?,?,?,?,?)',
+        (data['symbol'].upper(), data['open_date'], parse_shares(data['shares']), parse_money(data['total_buy'], 'total_buy'),
+         body_account(data), _entered_as_of(data['open_date']))
     )
     conn.commit()
     row = conn.execute('SELECT * FROM open_positions WHERE id = ?', (cur.lastrowid,)).fetchone()
@@ -325,9 +391,10 @@ def update_position(pos_id):
 
     conn = get_db()
     cur = conn.execute(
-        'UPDATE open_positions SET symbol=?, open_date=?, shares=?, total_buy=? WHERE id=?',
+        'UPDATE open_positions SET symbol=?, open_date=?, shares=?, total_buy=?, shares_as_of=? WHERE id=?',
         (data['symbol'].upper(), data['open_date'],
-         parse_shares(data['shares']), parse_money(data['total_buy']), pos_id)
+         parse_shares(data['shares']), parse_money(data['total_buy'], 'total_buy'),
+         _entered_as_of(data['open_date']), pos_id)
     )
     conn.commit()
     if cur.rowcount == 0:
@@ -491,6 +558,7 @@ def close_position(pos_id):
         return jsonify({'error': f'Missing fields: {", ".join(missing)}'}), 400
 
     conn = get_db()
+    _apply_splits(conn)     # match the broker: sell against post-split share counts
     pos = conn.execute('SELECT * FROM open_positions WHERE id = ?', (pos_id,)).fetchone()
     if not pos:
         conn.close()
@@ -934,15 +1002,86 @@ def _backfill_splits(symbols, start):
         _mark_splits_checked([s for s in pool.map(pull, todo) if s])
 
 
-def _refresh_market_cache(sym, from_date):
+def _epoch(day=None):
+    """Unix seconds for a YYYY-MM-DD day (UTC midnight), or for now."""
+    when = _dt.strptime(day, '%Y-%m-%d').replace(tzinfo=_tz.utc) if day else _dt.now(_tz.utc)
+    return int(when.timestamp())
+
+
+def _mark_refreshed(sym):
+    with _market_lock:
+        _market_refreshed[sym] = _time.monotonic()
+
+
+# Relative change in a finalized close that means Yahoo has restated history
+# rather than corrected a rounding. The smallest restatement that matters is a
+# benchmark dividend (~0.15% for QQQ), comfortably above this.
+_RESTATE_TOL = 5e-4
+
+
+def _restated(fresh, cached_row):
+    """Whether Yahoo's current (close, adj_close) for a cached day has moved.
+
+    Yahoo rewrites history retroactively: a split rescales every earlier close,
+    and each dividend rescales every earlier adjusted close. Rows cached before
+    the event keep the old scale, so appending new rows to them would splice two
+    incompatible series together.
+    """
+    if fresh is None:
+        return True
+    def moved(new, old):
+        return new is not None and old is not None and abs(new - old) > _RESTATE_TOL * abs(old)
+    return moved(fresh[0], cached_row['close']) or moved(fresh[1], cached_row['adj_close'])
+
+
+def _replace_history(sym, start):
+    """Re-pull a symbol's whole cached window (back to `start` at least) and
+    swap it in atomically, so every stored close shares Yahoo's current scale."""
+    conn = get_db()
+    first = conn.execute('SELECT min(date) FROM market_cache WHERE symbol = ?', (sym,)).fetchone()[0]
+    conn.close()
+    closes, splits = _yahoo_closes(sym, _epoch(min(start, first or start)), _epoch())
+    if not closes:
+        return       # an empty reply is an outage, not a reason to wipe the cache
+    conn = get_db()
+    with conn:
+        conn.execute('DELETE FROM market_cache WHERE symbol = ?', (sym,))
+        conn.executemany(
+            'INSERT INTO market_cache (symbol, date, close, adj_close) VALUES (?, ?, ?, ?)',
+            [(sym, d, v[0], v[1]) for d, v in closes.items()])
+    conn.close()
+    _store_splits(sym, splits)
+    _mark_refreshed(sym)
+
+
+def _top_up(sym):
+    """Append the days since a symbol's last cached close.
+
+    The fetch starts at the second-latest cached day: the latest may be an
+    intraday price that still needs finalizing, but the one before it is a
+    settled close, so a mismatch there can only mean history was restated —
+    in which case the whole window is re-pulled instead of appended to.
+    """
+    conn = get_db()
+    rows = conn.execute(
+        'SELECT date, close, adj_close FROM market_cache WHERE symbol = ? ORDER BY date DESC LIMIT 2',
+        (sym,)).fetchall()
+    conn.close()
+    if not rows:
+        return
+    anchor = rows[-1]
+    closes, splits = _yahoo_closes(sym, _epoch(anchor['date']), _epoch())
+    if _restated(closes.get(anchor['date']), anchor):
+        _replace_history(sym, anchor['date'])
+        return
+    _store_closes(sym, closes)
+    _store_splits(sym, splits)
+    _mark_refreshed(sym)
+
+
+def _refresh_market_cache(sym):
     try:
-        period1 = int(_dt.strptime(from_date, '%Y-%m-%d').replace(tzinfo=_tz.utc).timestamp())
-        period2 = int(_dt.now(_tz.utc).timestamp())
-        closes, splits = _yahoo_closes(sym, period1, period2)
-        _store_closes(sym, closes)
-        _store_splits(sym, splits)
-        with _market_lock:
-            _market_refreshed[sym] = _time.monotonic()
+        _top_up(sym)
     except Exception:
         pass
     finally:
@@ -981,21 +1120,11 @@ def market_sparkdata():
                     if spawn:
                         _market_refreshing.add(sym)
                 if spawn:
-                    # re-fetch from the last cached day so an intraday close gets finalized
-                    threading.Thread(target=_refresh_market_cache,
-                                     args=(sym, max(cached)), daemon=True).start()
+                    threading.Thread(target=_refresh_market_cache, args=(sym,), daemon=True).start()
                 return jsonify(cached)
             # cold cache: fetch the full window synchronously, then serve from SQLite next time
-            period1 = int(_dt.strptime(start, '%Y-%m-%d').replace(tzinfo=_tz.utc).timestamp())
-            period2 = int(_dt.now(_tz.utc).timestamp())
-            fetched, splits = _yahoo_closes(sym, period1, period2)
-            _store_closes(sym, fetched)
-            _store_splits(sym, splits)
-            with _market_lock:
-                _market_refreshed[sym] = _time.monotonic()
-            # fall back to the raw close when Yahoo omits an adjusted value
-            return jsonify({d: ((v[1] if v[1] is not None else v[0]) if adjusted else v[0])
-                            for d, v in fetched.items()})
+            _replace_history(sym, start)
+            return jsonify(_cached_closes([sym], start, adjusted)[sym])
         else:
             url = (f'https://query1.finance.yahoo.com/v7/finance/spark?symbols={sym}'
                    f'&range={range_}&interval=1d')
@@ -1017,27 +1146,40 @@ def market_sparkdata():
         return jsonify({}), 502
 
 
-def closes_for(symbols, start, adjusted=False, as_traded=False):
+def _cached_closes(symbols, start, adjusted, raw=False):
+    """{symbol: {date: close}} straight from market_cache. Adjusted reads fall
+    back to the raw close where Yahoo gave no adjusted value, unless `raw`."""
+    conn = get_db()
+    out = {}
+    for sym in symbols:
+        rows = conn.execute(
+            'SELECT date, close, adj_close FROM market_cache WHERE symbol = ? AND date >= ? ORDER BY date',
+            (sym, start)).fetchall()
+        if not adjusted:
+            out[sym] = {r['date']: r['close'] for r in rows}
+        elif raw:
+            out[sym] = {r['date']: r['adj_close'] for r in rows}
+        else:
+            out[sym] = {r['date']: (r['adj_close'] if r['adj_close'] is not None else r['close'])
+                        for r in rows}
+    conn.close()
+    return out
+
+
+def closes_for(symbols, start, adjusted=False):
     """{symbol: {date: close}} from `start`, served from cache and backfilled.
 
     A symbol is re-fetched when the cache starts more than a week after `start`,
     or when adjusted closes are wanted and the cached rows predate that column.
     Otherwise, once per _MARKET_TTL, the days since its last cached close are
     fetched first — forward-filling a stale tail would value holdings at prices
-    weeks out of date.
+    weeks out of date. Either way the cache stays on one consistent scale; see
+    _top_up for how restated history is detected.
 
-    `as_traded` undoes Yahoo's retroactive split adjustment, putting prices back
-    in the share terms the trades were recorded in. Use it for valuing holdings;
-    leave it off for benchmarks, where the series only needs internal consistency.
+    Closes are split-adjusted to today's share terms, as Yahoo serves them; pair
+    them with splits_for to scale lot share counts into the same terms.
     """
-    conn = get_db()
-    cached = {}
-    for sym in symbols:
-        rows = conn.execute(
-            'SELECT date, close, adj_close FROM market_cache WHERE symbol = ? AND date >= ? ORDER BY date',
-            (sym, start)).fetchall()
-        cached[sym] = {r['date']: (r['adj_close'] if adjusted else r['close']) for r in rows}
-    conn.close()
+    cached = _cached_closes(symbols, start, adjusted, raw=True)
 
     def covered(sym):
         days = cached[sym]
@@ -1046,58 +1188,44 @@ def closes_for(symbols, start, adjusted=False, as_traded=False):
         gap = (_dt.strptime(min(days), '%Y-%m-%d') - _dt.strptime(start, '%Y-%m-%d')).days
         return gap <= 7
 
-    # (symbol, fetch-from date, replaces the cache rather than extending it)
-    pulls = [(s, start, True) for s in symbols if not covered(s)]
+    # (symbol, re-pull the whole window rather than top up the tail)
+    pulls = [(s, True) for s in symbols if not covered(s)]
     with _market_lock:
         now = _time.monotonic()
-        pulls += [(s, max(cached[s]), False) for s in symbols
+        pulls += [(s, False) for s in symbols
                   if covered(s) and now - _market_refreshed.get(s, float('-inf')) > _MARKET_TTL]
 
     if pulls:
-        period2 = int(_dt.now(_tz.utc).timestamp())
-
         def pull(job):
-            sym, from_date, _ = job
+            sym, whole = job
             try:
-                period1 = int(_dt.strptime(from_date, '%Y-%m-%d').replace(tzinfo=_tz.utc).timestamp())
-                fetched, splits = _yahoo_closes(sym, period1, period2)
-                _store_closes(sym, fetched)
-                _store_splits(sym, splits)
-                with _market_lock:
-                    _market_refreshed[sym] = _time.monotonic()
-                return {d: ((v[1] if v[1] is not None else v[0]) if adjusted else v[0])
-                        for d, v in fetched.items()}
+                _replace_history(sym, start) if whole else _top_up(sym)
             except Exception:
-                return None
+                # keep whatever was cached; a missing symbol degrades one holding,
+                # it should not fail the whole series
+                pass
 
         with ThreadPoolExecutor(max_workers=8) as pool:
-            for (sym, _, full), days in zip(pulls, pool.map(pull, pulls)):
-                if days is None:
-                    # keep whatever was cached; a missing symbol degrades one holding,
-                    # it should not fail the whole series
-                    cached[sym] = {d: v for d, v in cached[sym].items() if v is not None}
-                elif full:
-                    cached[sym] = days
-                else:
-                    cached[sym].update(days)
+            list(pool.map(pull, pulls))
 
-    if as_traded:
-        _backfill_splits(symbols, start)
-        splits = _load_splits(symbols)
-        cached = {sym: analytics.unadjust_splits(hist, splits.get(sym) or {})
-                  for sym, hist in cached.items()}
+    return _cached_closes(symbols, start, adjusted)
 
-    return cached
+
+def splits_for(symbols, start):
+    """{symbol: {date: ratio}} for every known split, scanning symbols never checked."""
+    _backfill_splits(symbols, start)
+    return _load_splits(symbols)
 
 
 @app.get('/market/dailycloses')
 def market_dailycloses():
-    """Daily raw closes for several symbols at once, for marking holdings to market."""
+    """Daily split-adjusted closes for several symbols at once, plus their splits,
+    for marking holdings to market (see analytics.shares_in_current_terms)."""
     symbols = [s.strip().upper() for s in (request.args.get('symbols') or '').split(',') if s.strip()]
     start   = request.args.get('start')
     if not symbols or not start:
-        return jsonify({})
-    return jsonify(closes_for(symbols, start, as_traded=True))
+        return jsonify({'closes': {}, 'splits': {}})
+    return jsonify({'closes': closes_for(symbols, start), 'splits': splits_for(symbols, start)})
 
 
 # SPY is the cap-weighted baseline and the anchor for beta/vol/drawdown; RSP is
@@ -1139,7 +1267,8 @@ def analytics_timeseries():
     start        = min(candidates)
 
     symbols = sorted({x['symbol'] for x in trades + positions})
-    holdings_px  = closes_for(symbols, start, as_traded=True) if symbols else {}
+    holdings_px  = closes_for(symbols, start) if symbols else {}
+    holdings_spl = splits_for(symbols, start) if symbols else {}
     benchmark_px = closes_for(BENCHMARKS, start, adjusted=True)
 
     # SPY's dates are the market calendar; fall back to whatever prices we have.
@@ -1150,7 +1279,7 @@ def analytics_timeseries():
         return jsonify({'series': [], 'benchmarks': {}, 'stats': {}, 'start': start})
 
     series = analytics.build_daily_series(
-        days, positions, trades, contributions, income, holdings_px)
+        days, positions, trades, contributions, income, holdings_px, holdings_spl)
 
     benchmarks = {}
     for sym in BENCHMARKS:
