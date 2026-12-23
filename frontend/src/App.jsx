@@ -231,6 +231,9 @@ export default function App() {
     fetchTrades(); fetchPositions(); fetchCheckpoints(); fetchContributions(); fetchIncomeLogs()
   }, [fetchTrades, fetchPositions, fetchCheckpoints, fetchContributions, fetchIncomeLogs])
 
+  // Everything a brokerage import can add to.
+  const refetchLedger = () => Promise.all([fetchTrades(), fetchPositions(), fetchContributions(), fetchIncomeLogs()])
+
   // Look up stock splits for every held symbol (this asks Yahoo, so it runs
   // after positions are already on screen) and reload if any lot was restated.
   useEffect(() => {
@@ -304,7 +307,7 @@ export default function App() {
       <TabBar tab={tab} onTab={handleSetTab} positionCount={positions.length} checkpointCount={checkpoints.length} />
       <main className="main">
         {tab === 'dashboard' && <Dashboard account={account} trades={trades} spyData={spyData} indexPrices={indexPrices} indexHistory={indexHistory} holdingsHistory={holdingsHistory} contributions={contributions} positions={positions} prices={prices} incomeLogs={incomeLogs} />}
-        {tab === 'trades'    && <Trades trades={trades} onAdd={combined ? null : addTrade} onDelete={deleteTrade} onUpdate={updateTrade} positions={positions} onClosePosition={closePosition} />}
+        {tab === 'trades'    && <Trades account={account} trades={trades} onAdd={combined ? null : addTrade} onDelete={deleteTrade} onUpdate={updateTrade} onImported={refetchLedger} />}
         {tab === 'positions' && (
           <>
           <Positions

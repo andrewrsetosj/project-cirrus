@@ -13,6 +13,7 @@ from datetime import datetime as _dt, timezone as _tz
 from concurrent.futures import ThreadPoolExecutor
 import anthropic as _anthropic
 import analytics
+import sync
 import plaid
 from plaid.api import plaid_api
 from plaid.model.link_token_create_request import LinkTokenCreateRequest
@@ -21,7 +22,8 @@ from plaid.model.item_public_token_exchange_request import ItemPublicTokenExchan
 from plaid.model.accounts_balance_get_request import AccountsBalanceGetRequest
 from plaid.model.investments_holdings_get_request import InvestmentsHoldingsGetRequest
 from plaid.model.investments_transactions_get_request import InvestmentsTransactionsGetRequest
-from datetime import date as _date
+from plaid.model.investments_transactions_get_request_options import InvestmentsTransactionsGetRequestOptions
+from datetime import date as _date, timedelta as _timedelta
 from plaid.model.products import Products
 from plaid.model.country_code import CountryCode
 
@@ -72,24 +74,31 @@ _plaid_cfg = plaid.Configuration(
 )
 _plaid = plaid_api.PlaidApi(plaid.ApiClient(_plaid_cfg))
 
-def _load_plaid_token():
-    conn = get_db()
-    row = conn.execute("SELECT value FROM kv WHERE key='plaid_access_token'").fetchone()
-    conn.close()
-    return row['value'] if row else None
+# One Plaid connection per Cirrus account. The IRA keeps the key it had when there
+# was only one connection, so an existing Fidelity link carries on untouched.
+_PLAID_KEYS = {
+    'ira':       'plaid_access_token',
+    'brokerage': 'plaid_access_token:brokerage',
+}
 
-def _save_plaid_token(token):
+_plaid_tokens = {}    # account -> access token
+
+
+def _save_plaid_token(account, token):
     conn = get_db()
-    conn.execute("INSERT OR REPLACE INTO kv (key, value) VALUES ('plaid_access_token', ?)", (token,))
+    conn.execute('INSERT INTO kv (key, value) VALUES (?, ?)', (_PLAID_KEYS[account], token))
     conn.commit()
     conn.close()
 
-_plaid_access_token = None
 
-def _init_plaid_token():
-    global _plaid_access_token
+def _init_plaid_tokens():
     try:
-        _plaid_access_token = _load_plaid_token()
+        conn = get_db()
+        for account, key in _PLAID_KEYS.items():
+            row = conn.execute('SELECT value FROM kv WHERE key = ?', (key,)).fetchone()
+            if row:
+                _plaid_tokens[account] = row['value']
+        conn.close()
     except Exception:
         pass
 
@@ -186,6 +195,14 @@ def ensure_tables():
     pos_cols = [r[1] for r in conn.execute('PRAGMA table_info(open_positions)')]
     if 'shares_as_of' not in pos_cols:
         conn.execute('ALTER TABLE open_positions ADD COLUMN shares_as_of TEXT')
+    # Brokerage transactions the user has said to leave out of Cirrus.
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS sync_ignored (
+            account TEXT NOT NULL,
+            key     TEXT NOT NULL,
+            PRIMARY KEY (account, key)
+        )
+    ''')
     conn.execute('''
         CREATE TABLE IF NOT EXISTS market_splits (
             symbol TEXT NOT NULL,
@@ -1338,47 +1355,83 @@ def analytics_timeseries():
 
 # ── Plaid ─────────────────────────────────────────────────────────────────────
 
+def _plaid_account(value):
+    """Which connection a request is about. Absent means the IRA, the only one
+    there used to be; 'all' names no single connection, so it is refused."""
+    account = (value or 'ira').lower()
+    if account not in _PLAID_KEYS:
+        raise BadInput(f'account must be one of: {", ".join(_PLAID_KEYS)}')
+    return account
+
+
+_PLAID_MESSAGES = {
+    'PRODUCT_NOT_READY':   'Plaid is still collecting this account\'s history. Try again in a minute or two.',
+    'ITEM_LOGIN_REQUIRED': 'The brokerage needs you to sign in again. Use Reconnect.',
+}
+
+
+def _plaid_error(e):
+    """(response, status) for a failed Plaid call, with Plaid's error code when it gave one."""
+    try:
+        body = _json.loads(e.body)
+        code = body.get('error_code')
+        message = _PLAID_MESSAGES.get(code) or body.get('error_message') or str(e)
+    except (AttributeError, TypeError, ValueError):
+        code, message = None, str(e)
+    return jsonify({'error': message, 'code': code}), 500
+
+
 @app.post('/plaid/link-token')
 def plaid_link_token():
-    global _plaid_access_token
+    """A token that opens Plaid's sign-in window. For an account that is already
+    connected it opens in update mode, which repairs the existing connection."""
+    account = _plaid_account((request.get_json(silent=True) or {}).get('account'))
+    token   = _plaid_tokens.get(account)
     try:
+        mode = {'access_token': token} if token else {'products': [Products('investments')]}
         req = LinkTokenCreateRequest(
             user=LinkTokenCreateRequestUser(client_user_id='local-user'),
             client_name='Project Cirrus',
-            products=[Products('investments')],
             country_codes=[CountryCode('US')],
             language='en',
+            **mode,
         )
         resp = _plaid.link_token_create(req)
-        return jsonify({'link_token': resp.to_dict()['link_token']})
+        return jsonify({'link_token': resp.to_dict()['link_token'], 'update': bool(token)})
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return _plaid_error(e)
 
 
 @app.post('/plaid/exchange')
 def plaid_exchange():
-    global _plaid_access_token
-    public_token = (request.get_json(silent=True) or {}).get('public_token')
+    data = request.get_json(silent=True) or {}
+    public_token = data.get('public_token')
     if not public_token:
         return jsonify({'error': 'missing public_token'}), 400
+    account = _plaid_account(data.get('account'))
+    # Replacing a token would orphan a working connection for good.
+    if account in _plaid_tokens:
+        return jsonify({'error': f'{account} is already connected'}), 409
     try:
         resp = _plaid.item_public_token_exchange(
             ItemPublicTokenExchangeRequest(public_token=public_token)
         )
-        _plaid_access_token = resp.to_dict()['access_token']
-        _save_plaid_token(_plaid_access_token)
+        token = resp.to_dict()['access_token']
+        _save_plaid_token(account, token)
+        _plaid_tokens[account] = token
         return jsonify({'ok': True})
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return _plaid_error(e)
 
 
 @app.get('/plaid/balance')
 def plaid_balance():
-    if not _plaid_access_token:
+    token = _plaid_tokens.get(_plaid_account(request.args.get('account')))
+    if not token:
         return jsonify({'error': 'not connected'}), 400
     try:
         resp = _plaid.accounts_balance_get(
-            AccountsBalanceGetRequest(access_token=_plaid_access_token)
+            AccountsBalanceGetRequest(access_token=token)
         ).to_dict()
         accounts = [
             {
@@ -1392,98 +1445,264 @@ def plaid_balance():
         ]
         return jsonify(accounts)
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return _plaid_error(e)
+
+
+def _plaid_holdings(token):
+    resp = _plaid.investments_holdings_get(
+        InvestmentsHoldingsGetRequest(access_token=token)
+    ).to_dict()
+    secs = {s['security_id']: s for s in resp['securities']}
+    holdings = []
+    for h in resp['holdings']:
+        sec = secs.get(h['security_id']) or {}
+        holdings.append({
+            'name':      sec.get('name') or '',
+            'ticker':    sec.get('ticker_symbol') or '',
+            'quantity':  h['quantity'],
+            'value':     h['institution_value'] or h['quantity'] * (sec.get('close_price') or 0),
+            'cost':      h.get('cost_basis'),
+            'currency':  h.get('iso_currency_code', 'USD'),
+            'cash_like': bool(sec.get('is_cash_equivalent')),
+        })
+    return holdings
 
 
 @app.get('/plaid/holdings')
 def plaid_holdings():
-    if not _plaid_access_token:
+    token = _plaid_tokens.get(_plaid_account(request.args.get('account')))
+    if not token:
         return jsonify({'error': 'not connected'}), 400
     try:
-        resp = _plaid.investments_holdings_get(
-            InvestmentsHoldingsGetRequest(access_token=_plaid_access_token)
-        ).to_dict()
-        secs = {s['security_id']: s for s in resp['securities']}
-        holdings = [
-            {
-                'name':     secs.get(h['security_id'], {}).get('name', ''),
-                'ticker':   secs.get(h['security_id'], {}).get('ticker_symbol', ''),
-                'quantity': h['quantity'],
-                'value':    h['institution_value'] or (
-                    h['quantity'] * (secs.get(h['security_id'], {}).get('close_price') or 0)
-                ),
-                'cost':     h.get('cost_basis'),
-                'currency': h.get('iso_currency_code', 'USD'),
-            }
-            for h in resp['holdings']
-        ]
-        return jsonify(holdings)
+        return jsonify(_plaid_holdings(token))
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return _plaid_error(e)
 
 
 @app.get('/plaid/status')
 def plaid_status():
-    return jsonify({'connected': _plaid_access_token is not None})
+    return jsonify({
+        'connected': 'ira' in _plaid_tokens,
+        'accounts':  {account: account in _plaid_tokens for account in _PLAID_KEYS},
+    })
 
 
 @app.get('/plaid/debug')
 def plaid_debug():
-    if not _plaid_access_token:
+    token = _plaid_tokens.get(_plaid_account(request.args.get('account')))
+    if not token:
         return jsonify({'error': 'not connected'}), 400
     try:
         resp = _plaid.investments_holdings_get(
-            InvestmentsHoldingsGetRequest(access_token=_plaid_access_token)
+            InvestmentsHoldingsGetRequest(access_token=token)
         ).to_dict()
         return jsonify(resp)
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return _plaid_error(e)
 
 
 # ── Plaid: investment transactions ───────────────────────────────────────────
 
-@app.get('/plaid/investment-transactions')
-def plaid_investment_transactions():
-    if not _plaid_access_token:
-        return jsonify({'error': 'not connected'}), 400
-    try:
-        start = _date(2020, 1, 1)
-        end   = _date.today()
-        resp  = _plaid.investments_transactions_get(
+def _plaid_transactions(token):
+    """Every investment transaction Plaid holds, newest first, all types.
+
+    `cash` is signed from the account's side: positive is money in. Plaid reports
+    the opposite. `ticker` is empty for pure cash movements.
+    """
+    # Plaid serves at most 24 months of investment history, and at most 500
+    # transactions per call (100 if unasked), so page until the total is in.
+    end   = _date.today()
+    start = end - _timedelta(days=730)
+    secs, raw = {}, []
+    while True:
+        resp = _plaid.investments_transactions_get(
             InvestmentsTransactionsGetRequest(
-                access_token=_plaid_access_token,
+                access_token=token,
                 start_date=start,
                 end_date=end,
+                options=InvestmentsTransactionsGetRequestOptions(count=500, offset=len(raw)),
             )
         ).to_dict()
+        page = resp.get('investment_transactions') or []
+        raw += page
+        secs.update({s['security_id']: s for s in (resp.get('securities') or [])})
+        if not page or len(raw) >= (resp.get('total_investment_transactions') or 0):
+            break
 
-        secs = {s['security_id']: s for s in (resp.get('securities') or [])}
+    txns = []
+    for t in raw:
+        sec = secs.get(t.get('security_id')) or {}
+        txns.append({
+            'id':       t.get('investment_transaction_id'),
+            'date':     str(t.get('date') or ''),
+            'type':     str(t.get('type') or ''),
+            'subtype':  str(t.get('subtype') or ''),
+            'ticker':   (sec.get('ticker_symbol') or '').upper(),
+            'cash_like': bool(sec.get('is_cash_equivalent')),
+            'name':     t.get('name') or sec.get('name') or '',
+            'quantity': float(t.get('quantity') or 0),
+            'cash':     -float(t.get('amount') or 0),
+            'price':    t.get('price'),
+            'fees':     float(t.get('fees') or 0),
+        })
+    txns.sort(key=lambda x: x['date'], reverse=True)
+    return txns
 
-        txns = []
-        for t in (resp.get('investment_transactions') or []):
-            if t.get('type') not in ('buy', 'sell'):
-                continue
-            sec    = secs.get(t.get('security_id'), {})
-            ticker = (sec.get('ticker_symbol') or '').upper()
-            if not ticker:
-                continue
-            date_val = t.get('date')
-            txns.append({
-                'id':       t.get('investment_transaction_id'),
-                'date':     str(date_val) if date_val else '',
-                'ticker':   ticker,
-                'type':     t.get('type'),
-                'quantity': abs(float(t.get('quantity') or 0)),
-                'amount':   abs(float(t.get('amount')   or 0)),
-                'price':    t.get('price'),
-                'fees':     float(t.get('fees') or 0),
-                'name':     sec.get('name', ''),
-            })
 
-        txns.sort(key=lambda x: x['date'], reverse=True)
-        return jsonify(txns)
+@app.get('/plaid/activity')
+def plaid_activity():
+    """Everything the connected brokerage reports, untouched. Read-only."""
+    token = _plaid_tokens.get(_plaid_account(request.args.get('account')))
+    if not token:
+        return jsonify({'error': 'not connected'}), 400
+    try:
+        return jsonify(_plaid_transactions(token))
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return _plaid_error(e)
+
+
+@app.get('/plaid/investment-transactions')
+def plaid_investment_transactions():
+    """Just the buys and sells of securities, as unsigned amounts."""
+    token = _plaid_tokens.get(_plaid_account(request.args.get('account')))
+    if not token:
+        return jsonify({'error': 'not connected'}), 400
+    try:
+        return jsonify([
+            {'id': t['id'], 'date': t['date'], 'ticker': t['ticker'], 'type': t['type'],
+             'quantity': abs(t['quantity']), 'amount': abs(t['cash']),
+             'price': t['price'], 'fees': t['fees'], 'name': t['name']}
+            for t in _plaid_transactions(token)
+            if t['type'] in ('buy', 'sell') and t['ticker']
+        ])
+    except Exception as e:
+        return _plaid_error(e)
+
+
+# ── Brokerage sync ───────────────────────────────────────────────────────────
+
+_sync_lock = threading.Lock()    # a double click must not import twice
+
+
+def _sync_proposal(account, token):
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        txns     = pool.submit(_plaid_transactions, token)
+        holdings = pool.submit(_plaid_holdings, token)
+        txns, holdings = txns.result(), holdings.result()
+    conn = get_db()
+    if _apply_splits(conn):
+        conn.commit()
+    def rows(table):
+        return [dict(r) for r in conn.execute(f'SELECT * FROM {table} WHERE account = ?', (account,))]
+    positions = rows('open_positions')
+    ignored   = {r['key'] for r in rows('sync_ignored')}
+    trades, contributions, income = rows('trades'), rows('contributions'), rows('income_log')
+    conn.close()
+    splits = _load_splits(sorted({t['ticker'] for t in txns if t['ticker']} | {p['symbol'] for p in positions}))
+    out = sync.propose(txns, holdings, positions, trades, contributions, income, ignored, splits)
+    out['lots'] = [{k: p[k] for k in ('id', 'symbol', 'open_date', 'shares')}
+                   for p in sorted(positions, key=lambda p: (p['open_date'], p['id']))]
+    return out
+
+
+@app.get('/plaid/sync')
+def plaid_sync():
+    """Brokerage transactions Cirrus doesn't have. Proposes only; saves nothing."""
+    account = _plaid_account(request.args.get('account'))
+    if account not in _plaid_tokens:
+        return jsonify({'error': 'not connected'}), 400
+    try:
+        return jsonify(_sync_proposal(account, _plaid_tokens[account]))
+    except Exception as e:
+        return _plaid_error(e)
+
+
+@app.post('/plaid/sync/ignore')
+def plaid_sync_ignore():
+    data = request.get_json(silent=True) or {}
+    account, key = _plaid_account(data.get('account')), data.get('key')
+    if not key:
+        return jsonify({'error': 'missing key'}), 400
+    conn = get_db()
+    if data.get('ignored', True):
+        conn.execute('INSERT OR IGNORE INTO sync_ignored (account, key) VALUES (?, ?)', (account, key))
+    else:
+        conn.execute('DELETE FROM sync_ignored WHERE account = ? AND key = ?', (account, key))
+    conn.commit()
+    conn.close()
+    return jsonify({'ok': True})
+
+
+def _import_sell(conn, account, g, choice):
+    """Book one brokerage sale. Only lots already open on the sale date qualify,
+    so an old sale can never close something bought since."""
+    _apply_splits(conn)
+    lots = [dict(r) for r in conn.execute(
+        'SELECT * FROM open_positions WHERE symbol = ? AND account = ? AND open_date <= ? '
+        'ORDER BY open_date ASC, id ASC', (g['symbol'], account, g['date']))]
+    order = str(choice.get('order') or 'fifo')
+    if order == 'lifo':
+        lots.reverse()
+    elif order != 'fifo':
+        lead = [lot for lot in lots if str(lot['id']) == order]
+        if not lead:
+            raise BadInput(f"{g['symbol']} {g['date']}: lot #{order} was not open then")
+        lots = lead + [lot for lot in lots if str(lot['id']) != order]
+    held = round(sum(lot['shares'] for lot in lots), SHARE_DP)
+    if g['shares'] - held > SHARE_EPS:
+        raise BadInput(f"{g['symbol']} {g['date']}: sold {g['shares']} shares but Cirrus has {held}")
+    for lot, take, amount in _allocate_lots(lots, g['shares'], g['amount']):
+        _consume_lot(conn, lot, take, g['date'], amount)
+
+
+@app.post('/plaid/sync')
+def plaid_sync_import():
+    """Save the approved items, all or none.
+
+    The client sends only keys (and which lot a sale starts from). Amounts are
+    taken from a fresh proposal, so anything recorded since is not offered again.
+    """
+    data    = request.get_json(silent=True) or {}
+    account = _plaid_account(data.get('account'))
+    choices = {c.get('key'): c for c in data.get('items') or []}
+    if not choices:
+        return jsonify({'error': 'nothing selected'}), 400
+    if account not in _plaid_tokens:
+        return jsonify({'error': 'not connected'}), 400
+    with _sync_lock:
+        try:
+            offered = {g['key']: g for g in _sync_proposal(account, _plaid_tokens[account])['items']}
+        except Exception as e:
+            return _plaid_error(e)
+        for key in choices:
+            g = offered.get(key)
+            if not g or g['blocked'] or g['ignored']:
+                return jsonify({'error': 'The list has changed. Refresh and review it again.'}), 409
+
+        conn = get_db()
+        try:
+            backup = sqlite3.connect(f'{DB}.bak-sync')     # state just before the latest import
+            conn.backup(backup)
+            backup.close()
+            for g in (g for g in offered.values() if g['key'] in choices):    # already in order
+                if g['kind'] == 'buy':
+                    conn.execute(
+                        'INSERT INTO open_positions (symbol, open_date, shares, total_buy, account, shares_as_of) '
+                        'VALUES (?,?,?,?,?,?)',
+                        (g['symbol'], g['date'], round(g['shares'], SHARE_DP), g['amount'], account, g['date']))
+                elif g['kind'] == 'sell':
+                    _import_sell(conn, account, g, choices[g['key']])
+                else:
+                    table = 'income_log' if g['kind'] == 'income' else 'contributions'
+                    conn.execute(f'INSERT INTO {table} (date, amount, note, account) VALUES (?,?,?,?)',
+                                 (g['date'], g['amount'], g['name'][:80], account))
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+    return jsonify({'imported': len(choices)})
 
 
 # ── Claude: explain stock movement ───────────────────────────────────────────
@@ -1603,5 +1822,5 @@ def get_quote(symbol):
 
 if __name__ == '__main__':
     ensure_tables()
-    _init_plaid_token()
+    _init_plaid_tokens()
     app.run(debug=True, port=8080)
