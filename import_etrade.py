@@ -7,8 +7,8 @@ Maps activity rows onto Cirrus tables, all stamped with an account (default: bro
                         proceeds allocated pro-rata by shares.
   Online Transfer /
   Deposit            -> `contributions`
-  Interest Income    -> `income_log` (as a cumulative snapshot, matching how
-                        the Income card reads the latest entry)
+  Interest Income    -> `income_log`, one row per payment (the Income card and
+                        the daily series both sum entries)
 
 Dry-run by default; pass --apply to write. Refuses to apply into an account
 that already has rows unless --force is given (to avoid duplicate imports).
@@ -30,8 +30,15 @@ CASH_TYPES = ('Online Transfer', 'Deposit')
 
 
 def iso_date(mdy):
-    m, d, y = mdy.strip().split('/')
-    return f'20{y}-{m}-{d}'
+    """MM/DD/YY or MM/DD/YYYY, padded or not, to YYYY-MM-DD.
+
+    The zero padding matters: dates are compared as strings everywhere, and
+    '2026-9-8' sorts after '2026-10-01'.
+    """
+    m, d, y = (int(part) for part in mdy.strip().split('/'))
+    if y < 100:
+        y += 2000
+    return f'{y:04d}-{m:02d}-{d:02d}'
 
 
 def parse_rows(path):
@@ -105,13 +112,7 @@ def build(path, account):
                   'shares': lot['shares'], 'total_buy': r2(lot['cost'])}
                  for sym, q in sorted(lots.items()) for lot in q]
 
-    # income entries are cumulative snapshots in Cirrus
     income.sort(key=lambda e: e['date'])
-    running = 0.0
-    for e in income:
-        running = r2(running + e['amount'])
-        e['amount'] = running
-
     return contributions, income, trades, positions
 
 
@@ -137,9 +138,9 @@ def main():
     print(f'  open positions: {len(positions)}')
     for p in positions:
         print(f'    {p["symbol"]:<5} {p["open_date"]}  {p["shares"]:>3} sh  cost {p["total_buy"]:>10,.2f}')
-    print(f'  income snapshots: {len(income)}')
+    print(f'  income: {len(income)}')
     for e in income:
-        print(f'    {e["date"]}  cumulative {e["amount"]:,.2f}')
+        print(f'    {e["date"]}  {e["amount"]:>10,.2f}')
 
     if not args.apply:
         print('\nDry run — nothing written. Re-run with --apply to import.')

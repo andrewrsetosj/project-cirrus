@@ -280,10 +280,10 @@ export default function App() {
   // Initial price load when positions arrive (all accounts' symbols)
   useEffect(() => { if (allPositions.length) fetchPrices(allPositions) }, [allPositions, fetchPrices])
 
-  // 2-second auto-refresh for position prices when on Positions tab
+  // 10-second auto-refresh for position prices when on Positions tab
   useEffect(() => {
     if (tab !== 'positions' || !allPositions.length) return
-    const id = setInterval(() => fetchPrices(allPositions), 2000)
+    const id = setInterval(() => fetchPrices(allPositions), 10000)
     return () => clearInterval(id)
   }, [tab, allPositions, fetchPrices])
 

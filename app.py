@@ -6,7 +6,9 @@ import urllib.parse
 import json as _json
 import ssl
 import threading
+import certifi
 import time as _time
+from math import isfinite
 from datetime import datetime as _dt, timezone as _tz
 from concurrent.futures import ThreadPoolExecutor
 import anthropic as _anthropic
@@ -32,9 +34,23 @@ SHARE_DP = 8
 SHARE_EPS = 1e-8
 
 
-def parse_shares(value):
+class BadInput(ValueError):
+    """A request field that isn't a usable number; answered as a 400."""
+
+
+def _number(value, field):
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        raise BadInput(f'{field} must be a number') from None
+    if not isfinite(n):
+        raise BadInput(f'{field} must be a number')
+    return n
+
+
+def parse_shares(value, field='shares'):
     """Parse a user-supplied share count, rounded free of float noise."""
-    return round(float(value), SHARE_DP)
+    return round(_number(value, field), SHARE_DP)
 
 
 # Ledger dollar amounts are accumulated and differenced, so they get snapped to
@@ -43,9 +59,9 @@ def parse_shares(value):
 MONEY_DP = 2
 
 
-def parse_money(value):
+def parse_money(value, field='amount'):
     """Parse a user-supplied dollar amount, snapped to whole cents."""
-    return round(float(value), MONEY_DP)
+    return round(_number(value, field), MONEY_DP)
 
 _plaid_cfg = plaid.Configuration(
     host=plaid.Environment.Production,
@@ -80,6 +96,11 @@ def _init_plaid_token():
 
 app = Flask(__name__, static_folder='static', static_url_path='')
 DB = os.path.join(os.path.dirname(__file__), 'trades.db')
+
+
+@app.errorhandler(BadInput)
+def bad_input(e):
+    return jsonify({'error': str(e)}), 400
 
 
 def get_db():
@@ -219,7 +240,7 @@ def add_trade():
     cur = conn.execute(
         'INSERT INTO trades (symbol, open_date, close_date, shares, total_buy, total_sell, account) VALUES (?,?,?,?,?,?,?)',
         (data['symbol'].upper(), data['open_date'], data['close_date'],
-         parse_shares(data['shares']), parse_money(data['total_buy']), parse_money(data['total_sell']), body_account(data))
+         parse_shares(data['shares']), parse_money(data['total_buy'], 'total_buy'), parse_money(data['total_sell'], 'total_sell'), body_account(data))
     )
     conn.commit()
     row = conn.execute('SELECT * FROM trades WHERE id = ?', (cur.lastrowid,)).fetchone()
@@ -240,7 +261,7 @@ def update_trade(trade_id):
         '''UPDATE trades SET symbol=?, open_date=?, close_date=?, shares=?, total_buy=?, total_sell=?
            WHERE id=?''',
         (data['symbol'].upper(), data['open_date'], data['close_date'],
-         parse_shares(data['shares']), parse_money(data['total_buy']), parse_money(data['total_sell']), trade_id)
+         parse_shares(data['shares']), parse_money(data['total_buy'], 'total_buy'), parse_money(data['total_sell'], 'total_sell'), trade_id)
     )
     conn.commit()
     if cur.rowcount == 0:
@@ -415,7 +436,7 @@ def sell_symbol():
 
     try:
         sell_shares = parse_shares(data['shares'])
-        total_sell = parse_money(data['total_sell'])
+        total_sell = parse_money(data['total_sell'], 'total_sell')
     except (TypeError, ValueError):
         return jsonify({'error': 'shares and total_sell must be numbers'}), 400
     if sell_shares <= 0:
@@ -489,10 +510,10 @@ def close_position(pos_id):
         # as 0.9719999999999995 must still accept a sell of 0.972.
         if sell_shares <= 0 or sell_shares - pos['shares'] > SHARE_EPS:
             conn.close()
-            return jsonify({'error': f'shares must be between 1 and {pos["shares"]}'}), 400
+            return jsonify({'error': f'shares must be more than 0 and at most {pos["shares"]}'}), 400
         sell_shares = min(sell_shares, pos['shares'])
 
-    trade_id = _consume_lot(conn, pos, sell_shares, data['close_date'], parse_money(data['total_sell']))
+    trade_id = _consume_lot(conn, pos, sell_shares, data['close_date'], parse_money(data['total_sell'], 'total_sell'))
     conn.commit()
     trade = conn.execute('SELECT * FROM trades WHERE id = ?', (trade_id,)).fetchone()
     conn.close()
@@ -517,7 +538,7 @@ def add_checkpoint():
     conn = get_db()
     cur = conn.execute(
         'INSERT INTO checkpoints (symbol, name, price, checkpointed_at) VALUES (?,?,?,?)',
-        (data['symbol'].upper(), data.get('name', ''), float(data['price']),
+        (data['symbol'].upper(), data.get('name', ''), _number(data['price'], 'price'),
          _dt.now(_tz.utc).isoformat())
     )
     conn.commit()
@@ -539,9 +560,9 @@ def delete_checkpoint(cp_id):
 
 # ── Bulk market prices ───────────────────────────────────────────────────────
 
-_SSL = ssl.create_default_context()
-_SSL.check_hostname = False
-_SSL.verify_mode    = ssl.CERT_NONE
+# python.org builds on macOS ship without system root certificates, so verify
+# against certifi's bundle rather than switching verification off.
+_SSL = ssl.create_default_context(cafile=certifi.where())
 _HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
     'Accept': 'application/json',
@@ -646,21 +667,21 @@ def _history_batch(syms):
         return {}
 
 
-_hist_cache    = {}
-_hist_cache_ts = 0.0
-_HIST_TTL      = 300  # seconds
+_hist_cache = {}    # tuple of requested symbols -> (time.time() fetched, payload)
+_HIST_TTL   = 300   # seconds
 
 @app.get('/market/history')
 def market_history():
-    global _hist_cache, _hist_cache_ts
-    now = _time.time()
-    if _hist_cache and (now - _hist_cache_ts) < _HIST_TTL:
-        return jsonify(_hist_cache)
-
     raw     = request.args.get('symbols', '')
     symbols = [s.strip().upper() for s in raw.split(',') if s.strip()][:600]
     if not symbols:
         return jsonify({})
+    key = tuple(sorted(set(symbols)))
+    now = _time.time()
+    hit = _hist_cache.get(key)
+    if hit and (now - hit[0]) < _HIST_TTL:
+        return jsonify(hit[1])
+
     CHUNK  = 20
     chunks = [symbols[i:i+CHUNK] for i in range(0, len(symbols), CHUNK)]
     with ThreadPoolExecutor(max_workers=len(chunks)) as ex:
@@ -668,8 +689,7 @@ def market_history():
     merged = {}
     for p in parts:
         merged.update(p)
-    _hist_cache    = merged
-    _hist_cache_ts = now
+    _hist_cache[key] = (now, merged)
     return jsonify(merged)
 
 
@@ -710,7 +730,7 @@ def add_contribution():
     conn = get_db()
     cur = conn.execute(
         'INSERT INTO contributions (date, amount, note, account) VALUES (?,?,?,?)',
-        (data['date'], parse_money(data['amount']), data.get('note', ''), body_account(data))
+        (data['date'], parse_money(data['amount'], 'amount'), data.get('note', ''), body_account(data))
     )
     conn.commit()
     row = conn.execute('SELECT * FROM contributions WHERE id=?', (cur.lastrowid,)).fetchone()
@@ -750,7 +770,7 @@ def add_income():
     conn = get_db()
     cur = conn.execute(
         'INSERT INTO income_log (date, amount, note, account) VALUES (?,?,?,?)',
-        (data['date'], parse_money(data['amount']), data.get('note', ''), body_account(data))
+        (data['date'], parse_money(data['amount'], 'amount'), data.get('note', ''), body_account(data))
     )
     conn.commit()
     row = conn.execute('SELECT * FROM income_log WHERE id=?', (cur.lastrowid,)).fetchone()
@@ -766,7 +786,7 @@ def update_income(income_id):
     conn = get_db()
     cur = conn.execute(
         'UPDATE income_log SET date=?, amount=?, note=? WHERE id=?',
-        (data['date'], parse_money(data['amount']), data.get('note', ''), income_id)
+        (data['date'], parse_money(data['amount'], 'amount'), data.get('note', ''), income_id)
     )
     conn.commit()
     if cur.rowcount == 0:
@@ -1394,13 +1414,10 @@ def search_symbols():
             'https://query1.finance.yahoo.com/v1/finance/search'
             f'?q={urllib.parse.quote(q)}&quotesCount=7&newsCount=0&listsCount=0'
         )
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
         req = urllib.request.Request(url, headers={
             'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36'
         })
-        with urllib.request.urlopen(req, timeout=5, context=ctx) as r:
+        with urllib.request.urlopen(req, timeout=5, context=_SSL) as r:
             data = _json.loads(r.read())
         results = [
             {
